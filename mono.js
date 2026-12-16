@@ -2,7 +2,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-16.5"
+const VERSION = "2026-12-16.6"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -52,6 +52,7 @@ function dayStart(key) {
 const firstDay = key => key.slice(0, 8) + "01"
 const nextMonth = first => firstDay(addDays(first, 31))
 const lastMonth = first => firstDay(addDays(first, -1))
+const yearOf = month => { const list = [month]; while (list.length < 12) list.unshift(lastMonth(list[0])); return list } // the last 12 months
 const monday = key => addDays(key, -((new Date(key + "T12:00:00Z").getUTCDay() + 6) % 7))
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 const monthName = first => MONTHS[Number(first.slice(5, 7)) - 1]
@@ -124,12 +125,26 @@ function nextReads(cache, cards, now) {
     if (cur && !cur.hole && t.raw === c.raw && now - cur.upto > 12 * HOUR) add(3, cur.upto, month)
   }
   // Transfers nothing explains yet: perhaps the money went to a jar or a card that was not chosen. Those are read too, only to find out.
-  const unknown = allMoney(cache, cards, [before, month]).filter(x => x.name && !x.own && !x.side && !(x.name in readRules()))
+  const all = allMoney(cache, cards, yearOf(month)), unknown = all.filter(x => x.name && !x.own && !x.side && !x.ruled && x.t >= dayStart(before))
   if (unknown.length) for (const c of sidesOf(cache, cards)) for (const [k, order, end] of [[month, 2.4, now], [before, 2.6, dayStart(month)]]) {
     const t = (cache.tx || {})[c.id] || { m: {} }, m = t.m[k], f = failed(t, k)
     const newest = unknown.reduce((n, x) => (x.t < end && x.t >= dayStart(k) ? Math.max(n, x.t) : n), 0)
     if (!newest || (m && !m.hole && (m.upto >= Math.min(end, newest + 5 * MIN) || (k === month && t.raw === c.raw)))) continue
     if (!f || f.n < TRIES || now - f.at >= 12 * HOUR) jobs.push([f && f.n >= TRIES ? 4 : order, f ? f.at : t.at || 0, c, k])
+  }
+  // The months before, for the bars of the year, newest first. First the cards that count, then whatever may explain their transfers.
+  const older = yearOf(month).slice(0, 10), puzzles = all.filter(x => x.name && !x.own && !x.side && !x.known && x.t < dayStart(before))
+  const addOld = (order, c, k) => {
+    const t = (cache.tx || {})[c.id] || { m: {} }, m = t.m[k], f = failed(t, k)
+    if (m && whole(m, k)) return false
+    if (outSince(t, nextMonth(k), month)) return false
+    if (failed(t, nextMonth(k))) return true // first the later month
+    if (!f || f.n < TRIES || now - f.at > 7 * DAY) jobs.push([order, f ? f.at : -dayStart(k), c, k])
+    return !leftOut(t, k)
+  }
+  for (const k of older) {
+    const missing = cards.map(c => addOld(5, c, k)).some(Boolean)
+    if (!missing && puzzles.some(x => x.t >= dayStart(k) && x.t < dayStart(nextMonth(k)))) for (const c of sidesOf(cache, cards)) addOld(6, c, k)
   }
   return jobs.sort((a, b) => a[0] - b[0] || a[1] - b[1])
 }
@@ -158,6 +173,7 @@ async function readPart(cache, token, card, first, now) {
   if (!m.hole) m.upto = over ? end : now
   m.v = SHAPE
   m.hole = cut ? [from, oldest] : null
+  delete m.sum
   t.m[first] = m
   t.at = now
   if (over || m.hole) return
@@ -168,6 +184,9 @@ async function readPart(cache, token, card, first, now) {
 }
 // The other cards and the jars. Their money is not counted.
 const sidesOf = (cache, cards) => [...(cache.cards || []).filter(c => !cards.some(x => x.id === c.id)), ...(cache.boxes || [])]
+const whole = (m, k) => !m.hole && m.v === SHAPE && m.upto >= dayStart(nextMonth(k)) // a month that is over and was read to its end
+// A card gives no purchases from before it was made. So a month is also out if a later one was refused.
+const outSince = (t, k, month) => { for (let x = k; x <= month; x = nextMonth(x)) if (leftOut(t, x)) return true; return false }
 const chosen = (cache, choice) => (cache.cards || []).filter(c => !choice || choice.includes(c.id))
 
 // One round: the balance, the rates if there is a foreign card, and one month of one card. Each only if monobank allows it already.
@@ -194,12 +213,18 @@ async function sync(cache, token) {
   }
   const job = nextReads(cache, cards, now)[0]
   if (job && due(cache.monthAsked)) ok = await step("monthAsked", () => readMonth(cache, token, job[2], job[3], now)) && ok
+  // Twelve months are kept. Of those before the last one only the transfers, and the sums of the rest.
+  const month = firstDay(dayKey(now)), keep = yearOf(month)
   const kept = [...cards, ...sidesOf(cache, cards)]
-  // Only this month and the last one are kept.
-  const month = firstDay(dayKey(now)), keep = [month, lastMonth(month)]
   for (const [id, t] of Object.entries(cache.tx || {})) {
-    if (!kept.some(c => c.id === id)) delete cache.tx[id]
-    else for (const part of [t.m, t.bad || {}]) for (const k of Object.keys(part)) if (!keep.includes(k)) delete part[k]
+    if (!kept.some(c => c.id === id)) { delete cache.tx[id]; continue }
+    for (const part of [t.m, t.bad || {}]) for (const k of Object.keys(part)) if (!keep.includes(k)) delete part[k]
+    for (const [k, m] of Object.entries(t.m)) {
+      if (k >= keep[10] || m.sum || !whole(m, k)) continue
+      m.sum = [0, 0]
+      for (const [, , amount, , mcc, sign] of m.x) if (!TRANSFER.has(mcc)) { if (isIncome(amount, mcc, sign)) m.sum[1] += amount; else m.sum[0] -= amount }
+      m.x = m.x.filter(x => TRANSFER.has(x[4]))
+    }
   }
   writeCache(cache)
   return ok
@@ -229,6 +254,8 @@ GROUPS.forEach(([name, , codes]) => codes.forEach(c => { groupOf[c] = name }))
 const SYMBOL = { Other: "ellipsis", ...Object.fromEntries(GROUPS.map(([name, symbol]) => [name, symbol])) }
 
 // ---------- numbers ----------
+// Money back from a shop makes the spending smaller. Other money that comes in is income.
+const isIncome = (amount, mcc, sign) => amount > 0 && sign !== CANCELLED && ["Other", "Transfers", "Cash"].includes(groupOf[mcc] || "Other")
 // Everything that was read, and whether it only moved between own cards and jars. side: from a card that does not count, or a jar.
 function allMoney(cache, counted, months) {
   const all = [], rules = readRules(), withFop = counted.some(c => c.type === "fop")
@@ -236,21 +263,29 @@ function allMoney(cache, counted, months) {
     const m = ((cache.tx || {})[c.id] || { m: {} }).m[k]
     if (m) for (const [, t, amount, inOther, mcc, sign, name] of m.x) {
       if (side && !TRANSFER.has(mcc)) continue
-      all.push({ side, fop: c.type === "fop", card: c.id, cur: c.cur, t: t * 1000, amount, inOther, mcc, name, own: sign === OWN || (sign === FROM_FOP && withFop), back: sign === CANCELLED })
+      all.push({ side, fop: c.type === "fop", card: c.id, cur: c.cur, t: t * 1000, amount, inOther, mcc, sign, name, own: sign === OWN || (sign === FROM_FOP && withFop) })
     }
   }
   // Money from one's own card or jar to another leaves and arrives within minutes. It is neither spending nor income.
   // Only money from a FOP that does not count stays income.
-  const arrived = all.filter(x => x.amount > 0 && TRANSFER.has(x.mcc))
+  const arrived = {}, slot = t => Math.floor(t / (5 * MIN))
+  for (const y of all) if (y.amount > 0 && TRANSFER.has(y.mcc)) (arrived[slot(y.t)] = arrived[slot(y.t)] || []).push(y)
   for (const x of all) {
     if (x.amount >= 0 || !TRANSFER.has(x.mcc)) continue
-    const y = arrived.find(y => !y.pair && y.card !== x.card && Math.abs(y.t - x.t) <= 5 * MIN &&
+    const i = slot(x.t), y = [i, i + 1, i - 1].flatMap(n => arrived[n] || []).find(y => !y.pair && y.card !== x.card && Math.abs(y.t - x.t) <= 5 * MIN &&
       ((y.cur === x.cur && y.amount === -x.amount) || y.amount === Math.abs(x.inOther) || Math.abs(y.inOther) === -x.amount))
     if (!y) continue
     x.own = y.pair = true
     if (!(x.side && x.fop)) y.own = true
   }
-  for (const x of all) if (x.name && x.name in rules) x.own = rules[x.name]
+  // What a name was in the last two months, it was before too.
+  const recent = dayStart(months[months.length - 2] || months[0]), seen = {}
+  for (const x of all) if (x.name && !x.side && x.t >= recent) (seen[x.name] = seen[x.name] || []).push(x.own)
+  for (const x of all) if (x.name && !x.side && x.t < recent && seen[x.name]) {
+    x.known = true
+    if (seen[x.name].every(Boolean)) x.own = true
+  }
+  for (const x of all) if (x.name && x.name in rules) { x.own = rules[x.name]; x.ruled = x.known = true }
   return all
 }
 function numbers(cache, choice, now) {
@@ -267,13 +302,12 @@ function numbers(cache, choice, now) {
   })
   const ready = has(month), readyOld = ready && has(before, true)
 
-  const all = allMoney(cache, counted, [before, month]).filter(x => !x.side)
+  const all = allMoney(cache, counted, yearOf(month)).filter(x => !x.side)
   const spent = [], came = []
   for (const x of all) {
     if (x.own) continue
     const group = groupOf[x.mcc] || "Other"
-    // Money back from a shop makes the spending smaller. Other money that comes in is income.
-    if (x.amount > 0 && !x.back && (group === "Other" || group === "Transfers" || group === "Cash")) {
+    if (isIncome(x.amount, x.mcc, x.sign)) {
       came.push({ t: x.t, uah: x.amount / 100 * (rate(x.cur) || 0) })
       continue
     }
@@ -300,15 +334,21 @@ function numbers(cache, choice, now) {
   const groups = {}
   if (ready) for (const x of spent) if (x.t >= dayStart(month)) groups[x.group] = (groups[x.group] || 0) + x.uah
   const income = ready ? came.reduce((n, x) => n + (x.t >= dayStart(month) ? x.uah : 0), 0) : null
+  const months = yearOf(month).map(k => {
+    const from = dayStart(k), to = dayStart(nextMonth(k)), parts = counted.map(c => ({ c, m: (tx[c.id] || { m: {} }).m[k], out: outSince(tx[c.id], k, month) }))
+    const known = k === month ? ready : parts.some(p => p.m) && parts.every(p => (p.m ? !p.m.hole : p.out))
+    const of = (list, i) => Math.max(0, list.reduce((n, x) => n + (x.t >= from && x.t < to ? x.uah : 0), 0) + parts.reduce((n, p) => n + (p.m && p.m.sum ? p.m.sum[i] / 100 * (rate(p.c.cur) || 0) : 0), 0))
+    return { name: monthName(k), now: k === month, spent: known ? of(spent, 0) : 0, came: known ? of(came, 1) : 0 }
+  })
   const transfers = {}, jobs = nextReads(cache, cards, now)
-  for (const x of all) if (x.name && x.t >= dayStart(month)) {
-    const g = transfers[x.name] = transfers[x.name] || { name: x.name, n: 0, out: 0, came: 0, own: 0 }, uah = x.amount / 100 * (rate(x.cur) || 0)
+  for (const x of all) if (x.name) {
+    const now = x.t >= dayStart(month), key = (now ? "1" : "0") + x.name, g = transfers[key] = transfers[key] || { name: x.name, now, n: 0, out: 0, came: 0, own: 0 }, uah = x.amount / 100 * (rate(x.cur) || 0)
     g.n++
     if (uah < 0) g.out -= uah
     else g.came += uah
     if (x.own) g.own++
   }
-  return { total, credit, income, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: jobs.filter(j => j[0] === 0 || j[0] === 2).length, checks: jobs.filter(j => j[0] % 1).length, transfers }
+  return { total, credit, income, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: jobs.filter(j => j[0] === 0 || j[0] === 2).length, checks: jobs.filter(j => j[0] % 1).length, year: jobs.filter(j => j[0] >= 5).length, months, transfers }
 }
 const money = n => String(Math.abs(Math.round(n))).replace(/\B(?=(\d{3})+$)/g, " ")
 
@@ -335,13 +375,26 @@ function write(dc, s, x, y, w, size, hex, weight) {
   dc.setTextAlignedCenter()
   dc.drawTextInRect(s, new Rect(x, y, w, size * 1.3))
 }
+const short = n => (n < 1000 ? String(Math.round(n)) : n < 9950 ? (n / 1000).toFixed(1).replace(".0", "") + "k" : n < 999500 ? Math.round(n / 1000) + "k" : (n / 1e6).toFixed(1).replace(".0", "") + "M")
+// Twelve months. Each bar is what was spent, and on top of it what came in.
+function yearBars(months, w, h) {
+  const dc = canvas(w, h), gap = 4, bw = (w - 11 * gap) / 12, most = Math.max(1, ...months.map(m => m.spent + m.came)), room = h - 17
+  months.forEach((m, i) => {
+    const x = i * (bw + gap), foot = h - 15, a = m.spent >= 1 ? Math.max(2, m.spent / most * room) : 0, b = m.came >= 1 ? Math.max(2, m.came / most * room) : 0
+    if (!a && !b) fillRect(dc, x, foot - 2, bw, 2, 1, C.track)
+    fillRect(dc, x, foot - a, bw, a, 2, C.spent)
+    fillRect(dc, x, foot - a - (a && b ? 1.5 : 0) - b, bw, b, 2, C.came)
+    write(dc, m.name[0], x - 3, h - 12, bw + 6, 9, m.now ? C.on : C.dim, m.now ? "bold" : "regular")
+  })
+  return dc.getImage()
+}
 // Monday to Sunday, with what was spent on each day.
 function weekBars(days, w, h) {
-  const dc = canvas(w, h), gap = 14, bw = (w - 6 * gap) / 7, most = Math.max(1, ...days.map(d => d.uah || 0)), room = h - 30
+  const dc = canvas(w, h), side = 3, gap = 5, bw = (w - 2 * side - 6 * gap) / 7, most = Math.max(1, ...days.map(d => d.uah || 0)), room = h - 30
   days.forEach((d, i) => {
-    const x = i * (bw + gap), v = Math.round(d.uah || 0), bh = v ? Math.max(3, v / most * room) : 3, y = h - 15 - bh
+    const x = side + i * (bw + gap), v = Math.round(d.uah || 0), bh = v ? Math.max(3, v / most * room) : 3, y = h - 15 - bh
     fillRect(dc, x, y, bw, bh, v ? 3.5 : 1.5, v ? C.spent : C.track)
-    if (v) write(dc, v < 100000 ? money(v) : Math.round(v / 1000) + "k", x - gap / 2, y - 13, bw + gap, 9.5, C.ink, "semibold")
+    if (v) write(dc, short(v), x - gap / 2, y - 13, bw + gap, 8.5, C.ink, "semibold")
     write(dc, "MTWTFSS"[i], x, h - 12.5, bw, 10, d.today ? C.on : C.dim, d.today ? "bold" : "regular")
   })
   return dc.getImage()
@@ -403,36 +456,38 @@ function hero(w, d, size, under) {
   c.setPadding(0, 6, (size - 15) * 0.24, 0) // on the baseline of the balance
   words(c, 15)
 }
-function cards(parent, { periods, income }, full, low) {
-  const s = row(parent), cw = Math.floor((full - 16) * 0.312), wide = full - 16 - 2 * cw // the month has more to show
+// Two cards: today and the week over the days, the month and its income over the year.
+function cards(parent, n, full, low, chart) {
+  const s = row(parent), cw = Math.floor((full - 8) / 2), [today, week, month] = n.periods, tight = full < 300
   s.spacing = 8
-  for (const p of periods) {
-    const c = s.addStack(), diff = p.was === null || p.now === null ? null : Math.round(p.now) - Math.round(p.was)
+  const cell = (r, name, value, hex, was, than) => {
+    const c = r.addStack(), d = was === null || value === null ? null : Math.round(value) - Math.round(was)
     c.layoutVertically()
-    c.size = new Size(p === periods[2] ? wide : cw, low ? 74 : 86)
+    c.size = new Size(Math.floor((cw - 18) / 2), 0)
+    lineText(c, name, low ? 11 : 11.5, C.dim, "semibold")
+    lineText(c, value === null ? "–" : (Math.round(value) < 0 ? "−" : "") + money(value), tight ? 14.5 : low ? 16 : 18, value === null ? C.ink : hex, "bold")
+    lineText(c, d === null ? " " : d ? (d > 0 ? "+" : "−") + money(d) : "Same", low ? 11.5 : 12.5, !d ? C.dim : d > 0 ? C.more : C.less, "bold")
+    lineText(c, d === null ? " " : "vs " + than, tight ? 9 : 10, C.dim)
+  }
+  const spent = p => [p.name, p.now, C.spent, p.was, p.than]
+  for (const [a, b, bars] of [[spent(today), spent(week), (w, h) => weekBars(n.days, w, h)], [spent(month), ["Income", n.income, C.came, null, ""], (w, h) => yearBars(n.months, w, h)]]) {
+    const c = s.addStack()
+    c.layoutVertically()
+    c.size = new Size(cw, (low ? 69 : 76) + (chart || 0))
     c.backgroundColor = col(C.card)
     c.cornerRadius = 13
-    c.setPadding(low ? 5 : 7, 10, low ? 5 : 7, 6)
-    lineText(c, p.name, low ? 11 : 11.5, C.dim, "semibold")
-    line(c, r => amount(r, p.now, low ? 18 : 20, 12, C.spent))
-    if (!low) c.addSpacer(2)
-    // The month also shows what came in, so its comparison takes one line.
-    if (p === periods[2] && income !== null) {
-      line(c, r => {
-        text(r, (Math.round(income) ? "+" : "") + money(income), low ? 12.5 : 14, C.came, "bold")
-        r.addSpacer(3)
-        text(r, "income", low ? 10 : 10.5, C.dim)
-      })
-      line(c, r => {
-        if (diff === null) return text(r, " ", low ? 10 : 10.5, C.dim)
-        text(r, diff ? (diff > 0 ? "+" : "−") + money(diff) : "Same", low ? 10 : 10.5, !diff ? C.dim : diff > 0 ? C.more : C.less, "semibold")
-        r.addSpacer(3)
-        text(r, "vs " + p.than.slice(0, 3), low ? 10 : 10.5, C.dim)
-      })
-      continue
+    c.setPadding(8, 10, 7, 8)
+    const r = row(c)
+    r.topAlignContent()
+    cell(r, ...a)
+    cell(r, ...b)
+    if (!chart) continue
+    c.addSpacer()
+    if (n.ready || a[0] !== "Today") c.addImage(bars(cw - 18, chart - 8)).imageSize = new Size(cw - 18, chart - 8)
+    else {
+      lineText(c, n.out && n.out === n.all ? "No purchases given" : "Reading" + (n.all > 1 ? `, ${n.read} of ${n.all}` : ""), 12, C.dim)
+      c.addSpacer()
     }
-    lineText(c, diff === null ? " " : diff ? (diff > 0 ? "+" : "−") + money(diff) : "Same", low ? 12.5 : 14, !diff ? C.dim : diff > 0 ? C.more : C.less, "bold")
-    lineText(c, diff === null ? " " : "vs " + p.than, low ? 10 : 10.5, C.dim)
   }
 }
 function groupRows(parent, groups, full, count, h) {
@@ -474,7 +529,7 @@ function buildWidget(family, d, now) {
   root.setPadding(0, 0, 0, 0)
   root.url = `scriptable:///run/${encodeURIComponent(Script.name())}${d.refused ? "" : "?show=" + family}`
   // Until everything is read, monobank is asked again as soon as it allows.
-  root.refreshAfterDate = new Date(now + (d.n.left || d.n.checks ? 1.5 : REFRESH_MIN) * MIN)
+  root.refreshAfterDate = new Date(now + (d.n.left || d.n.checks ? 1.5 : d.n.year ? 5 : REFRESH_MIN) * MIN)
   w.layoutVertically()
   w.setPadding(14, 16, 14, 16)
   w.backgroundColor = col(C.bg, 0.01) // not seen, but makes the gaps tappable too
@@ -508,16 +563,8 @@ function buildWidget(family, d, now) {
     cards(w, d.n, full, low)
     return root
   }
-  w.addSpacer(low ? 4 : 6)
-  cards(w, d.n, full, low)
-  w.addSpacer()
-  const box = w.addStack(), bh = narrow ? 64 : low ? 76 : 88
-  box.size = new Size(full, bh)
-  box.backgroundColor = col(C.card)
-  box.cornerRadius = 13
-  box.centerAlignContent()
-  if (d.n.ready) box.addImage(weekBars(d.n.days, full - 20, bh - 14)).imageSize = new Size(full - 20, bh - 14)
-  else text(box, d.n.out && d.n.out === d.n.all ? "monobank gives no purchases now" : "Reading your purchases" + (d.n.all > 1 ? `, ${d.n.read} of ${d.n.all}` : ""), 13, C.dim)
+  w.addSpacer(low ? 4 : 8)
+  cards(w, d.n, full, low, narrow ? 62 : low ? 82 : 100)
   w.addSpacer()
   const count = narrow ? 3 : 4
   groupRows(w, d.n.groups, full, count, low ? 24 : 25)
@@ -582,6 +629,9 @@ const TYPES = { black: "Black", white: "White", platinum: "Platinum", iron: "Iro
 const SIGNS = { 980: "₴", 840: "$", 978: "€", 985: "zł", 826: "£" }
 const steps = list => `<div class="card">${list.map((x, i) => `<div class="step"><b>${i + 1}</b><span>${x}</span></div>`).join("")}</div>`
 function view(S) {
+  if (S.stage === "year") return S.left
+    ? `<h2>Loading your year</h2><p class="lead">monobank allows one part a minute. Keep this page open to finish sooner, or close it: the widget goes on by itself.</p><div class="status"><span class="dot"></span>${S.left} to go</div>`
+    : `<h2>Your year is loaded</h2><p class="lead">Close this page and tap the widget.</p>`
   const bar = n => `<div class="bar" role="img" aria-label="Step ${n} of 4">${[1, 2, 3, 4].map(i => `<i${i <= n ? ' class="done"' : ""}></i>`).join("")}</div>`
   const head = (n, title, lead) => `${bar(n)}<h2>${title}</h2><p class="lead">${lead}</p>`
   const bad = S.error ? `<div class="status bad" role="alert">${esc(S.error)}</div>` : ""
@@ -608,9 +658,11 @@ async function setup(stage) {
   const S = { stage, error: null, busy: false, cards: [], use: readChoice() || [], left: 0 }
   const offer = cache => { S.cards = cache.cards || []; if (!S.use.length) S.use = S.cards.filter(c => c.type !== "fop").map(c => c.id) }
   if (!stage) S.stage = !readToken() ? "token" : !readChoice() ? "cards" : "widget"
+  const toGo = cache => { const n = numbers(cache, readChoice(), Date.now()); return n.left + (S.stage === "year" ? n.checks + n.year : 0) }
+  if (stage === "year") S.left = toGo(readCache())
   offer(readCache())
   if (S.stage === "cards" && !S.cards.length) S.stage = "token"
-  const w = new WebView(), live = () => S.stage === "widget" || (S.stage === "done" && S.left > 0)
+  const w = new WebView(), live = () => S.stage === "widget" || (["done", "year"].includes(S.stage) && S.left > 0)
   let shown = view(S), shownStage = S.stage
   const draw = async () => {
     const html = view(S)
@@ -659,7 +711,7 @@ async function setup(stage) {
     } else if (t.do === "look") {
       const cache = readCache()
       if (!cache.monthAsked || Date.now() - cache.monthAsked >= PAUSE) await sync(cache, readToken())
-      S.left = numbers(cache, readChoice(), Date.now()).left
+      S.left = toGo(cache)
       if (S.stage === "widget" && fm.fileExists(ranPath)) S.stage = "done"
     }
     await draw()
@@ -717,7 +769,7 @@ async function transfersList() {
   const table = new UITable(), cache = readCache()
   table.showSeparators = true
   const draw = () => {
-    const n = numbers(cache, readChoice(), Date.now()), list = Object.values(n.transfers).sort((a, b) => b.out + b.came - a.out - a.came)
+    const n = numbers(cache, readChoice(), Date.now()), list = Object.values(n.transfers).sort((a, b) => b.now - a.now || b.out + b.came - a.out - a.came), first = list.findIndex(g => !g.now)
     table.removeAllRows()
     const top = new UITableRow()
     top.height = 76
@@ -726,6 +778,11 @@ async function transfersList() {
     lead.subtitleFont = Font.systemFont(13)
     table.addRow(top)
     for (const g of list) {
+      if (g === list[first]) {
+        const r = new UITableRow()
+        r.addText("Before this month").titleFont = Font.boldSystemFont(17)
+        table.addRow(r)
+      }
       const own = g.own === g.n, r = new UITableRow()
       r.height = 60
       r.dismissOnSelect = false
@@ -754,7 +811,8 @@ async function menu() {
     const m = new Alert(), refused = !!readCache().refused
     m.title = "Mono"
     if (refused) m.message = "monobank doesn't accept the token any more."
-    const items = [["Show the widget", "large"], ["Transfers", "transfers"], ["Update", "update"], ["Choose cards", "cards"], ["New token", "token"], ["Forget everything", "forget"]]
+    const left = numbers(readCache(), readChoice(), Date.now()).year
+    const items = [["Show the widget", "large"], ["Transfers", "transfers"], ...(left && !refused ? [["Load the year", "year"]] : []), ["Update", "update"], ["Choose cards", "cards"], ["New token", "token"], ["Forget everything", "forget"]]
     items.forEach(([label]) => m.addAction(label))
     m.addCancelAction("Close")
     const i = await m.present()
