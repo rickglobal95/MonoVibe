@@ -2,7 +2,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-16.3"
+const VERSION = "2026-12-16.4"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -12,7 +12,7 @@ const REFRESH_MIN = 15
 const PAUSE = 62 * 1000 // monobank answers each kind of request once in 60 seconds
 const PAGE_OF = 500 // a fuller answer may be cut off, so the rest is asked for
 
-const C = { bg: "#10161F", ink: "#F4F6FA", dim: "#9AA7B8", track: "#2A3443", card: "#1A2431", on: "#FFD166", more: "#FF7B6B", less: "#5BD68A" }
+const C = { bg: "#10161F", ink: "#F4F6FA", dim: "#9AA7B8", track: "#2A3443", card: "#1A2431", on: "#FFD166", more: "#FF7B6B", less: "#5BD68A", spent: "#FF7B6B", came: "#5BD68A" }
 const col = (hex, a = 1) => new Color(hex, a)
 
 // ---------- storage, only on this iPhone ----------
@@ -87,12 +87,13 @@ async function readRates() {
 
 // ---------- reading purchases ----------
 // Kept of each: [id, time in seconds, amount, amount in the purchase's currency, kind of shop (MCC), sign].
-const OWN = 1, CANCELLED = 2
+const OWN = 1, CANCELLED = 2, FROM_FOP = 3
+const SHAPE = 2 // what is kept of a purchase. This month is read again once if it was kept by an older version.
 function signOf(x, jars) {
   const d = x.description || ""
   if (/^скасування/i.test(d)) return CANCELLED
   if (!TRANSFER.has(x.mcc)) return 0
-  if (/^(на|з|зі|із) .*(картк[уи]|рахун(ок|ку))$/i.test(d) && /(чорн|біл|платин|залізн|iron|жовт|дитяч|доларов|євро|валютн|фоп|єпідтримк)/i.test(d)) return OWN
+  if (/^(на|з|зі|із) .*(картк|рахун)/i.test(d) && /(чорн|біл|платин|залізн|iron|жовт|дитяч|доларов|євро|валютн|фоп|єпідтримк)/i.test(d)) return x.amount > 0 && /фоп/i.test(d) ? FROM_FOP : OWN
   return jars.some(t => d.includes(t)) && /[«"“]|банк[аиуі]|поповнення|накопичен/i.test(d) ? OWN : 0
 }
 // A card whose purchases monobank does not give must not hold up the others: after a failure the rest goes first,
@@ -111,7 +112,7 @@ function nextReads(cache, cards, now) {
       jobs.push([f && f.n >= TRIES ? 4 : order, f ? f.at : since, c, k])
     }
     if (!cur || cur.hole) add(0, t.at || 0, month)
-    else if (t.raw !== c.raw) add(1, t.at || 0, month)
+    else if (t.raw !== c.raw || cur.v !== SHAPE) add(1, t.at || 0, month)
     if (!old || old.hole || old.upto < dayStart(month)) add(2, t.at || 0, before)
     if (cur && !cur.hole && t.raw === c.raw && now - cur.upto > 12 * HOUR) add(3, cur.upto, month)
   }
@@ -132,7 +133,7 @@ async function readPart(cache, token, card, first, now) {
   const t = cache.tx[card.id], m = t.m[first] || { x: [], upto: 0, hole: null }
   const start = dayStart(first), end = dayStart(nextMonth(first)), over = now >= end
   // Held amounts can still change for some days, so the newest days are read again each time.
-  const from = m.hole ? m.hole[0] : Math.floor(Math.max(start, m.upto ? m.upto - 5 * DAY : 0) / 1000), to = m.hole ? m.hole[1] : Math.floor((over ? end : now) / 1000) - (over ? 1 : 0)
+  const from = m.hole ? m.hole[0] : Math.floor(Math.max(start, m.upto && m.v === SHAPE ? m.upto - 5 * DAY : 0) / 1000), to = m.hole ? m.hole[1] : Math.floor((over ? end : now) / 1000) - (over ? 1 : 0)
   const list = await ask(`/personal/statement/${encodeURIComponent(card.id)}/${from}/${to}`, token)
   if (!Array.isArray(list)) throw new Error("monobank sent no purchases")
   const oldest = list.reduce((n, x) => Math.min(n, x.time), to), cut = list.length >= PAGE_OF && oldest > from && oldest < to, read = cut ? oldest : from
@@ -140,6 +141,7 @@ async function readPart(cache, token, card, first, now) {
   for (const x of list) all.set(x.id, [x.id, x.time, x.amount, x.operationAmount, x.mcc, signOf(x, cache.jars || [])])
   m.x = [...all.values()]
   if (!m.hole) m.upto = over ? end : now
+  m.v = SHAPE
   m.hole = cut ? [from, oldest] : null
   t.m[first] = m
   t.at = now
@@ -223,10 +225,10 @@ function numbers(cache, choice, now) {
   })
   const ready = has(month), readyOld = ready && has(before, true)
 
-  const all = []
+  const all = [], withFop = counted.some(c => c.type === "fop")
   for (const c of counted) for (const k of [before, month]) {
     const m = tx[c.id] && tx[c.id].m[k]
-    if (m) for (const [, t, amount, inOther, mcc, sign] of m.x) all.push({ card: c.id, cur: c.cur, t: t * 1000, amount, inOther, mcc, own: sign === OWN, back: sign === CANCELLED })
+    if (m) for (const [, t, amount, inOther, mcc, sign] of m.x) all.push({ card: c.id, cur: c.cur, t: t * 1000, amount, inOther, mcc, own: sign === OWN || (sign === FROM_FOP && withFop), back: sign === CANCELLED })
   }
   // Money from one of these cards to another leaves and arrives within minutes. It is not spending.
   const arrived = all.filter(x => x.amount > 0 && TRANSFER.has(x.mcc))
@@ -236,12 +238,15 @@ function numbers(cache, choice, now) {
       ((y.cur === x.cur && y.amount === -x.amount) || y.amount === Math.abs(x.inOther) || Math.abs(y.inOther) === -x.amount))
     if (y) x.own = y.own = true
   }
-  const spent = []
+  const spent = [], came = []
   for (const x of all) {
     if (x.own) continue
     const group = groupOf[x.mcc] || "Other"
     // Money back from a shop makes the spending smaller. Other money that comes in is income.
-    if (x.amount > 0 && !x.back && (group === "Other" || group === "Transfers" || group === "Cash")) continue
+    if (x.amount > 0 && !x.back && (group === "Other" || group === "Transfers" || group === "Cash")) {
+      came.push({ t: x.t, uah: x.amount / 100 * (rate(x.cur) || 0) })
+      continue
+    }
     spent.push({ t: x.t, uah: -x.amount / 100 * (rate(x.cur) || 0), group })
   }
   const sum = (from, to) => spent.reduce((n, x) => n + (x.t >= from && x.t < to ? x.uah : 0), 0)
@@ -264,7 +269,8 @@ function numbers(cache, choice, now) {
   })
   const groups = {}
   if (ready) for (const x of spent) if (x.t >= dayStart(month)) groups[x.group] = (groups[x.group] || 0) + x.uah
-  return { total, credit, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: nextReads(cache, cards, now).filter(j => j[0] === 0 || j[0] === 2).length }
+  const income = ready ? came.reduce((n, x) => n + (x.t >= dayStart(month) ? x.uah : 0), 0) : null
+  return { total, credit, income, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: nextReads(cache, cards, now).filter(j => j[0] === 0 || j[0] === 2).length }
 }
 const money = n => String(Math.abs(Math.round(n))).replace(/\B(?=(\d{3})+$)/g, " ")
 
@@ -296,7 +302,7 @@ function weekBars(days, w, h) {
   const dc = canvas(w, h), gap = 14, bw = (w - 6 * gap) / 7, most = Math.max(1, ...days.map(d => d.uah || 0)), room = h - 30
   days.forEach((d, i) => {
     const x = i * (bw + gap), v = Math.round(d.uah || 0), bh = v ? Math.max(3, v / most * room) : 3, y = h - 15 - bh
-    fillRect(dc, x, y, bw, bh, v ? 3.5 : 1.5, v ? C.on : C.track)
+    fillRect(dc, x, y, bw, bh, v ? 3.5 : 1.5, v ? C.spent : C.track)
     if (v) write(dc, v < 100000 ? money(v) : Math.round(v / 1000) + "k", x - gap / 2, y - 13, bw + gap, 9.5, C.ink, "semibold")
     write(dc, "MTWTFSS"[i], x, h - 12.5, bw, 10, d.today ? C.on : C.dim, d.today ? "bold" : "regular")
   })
@@ -325,11 +331,11 @@ function line(parent, draw) {
 }
 const lineText = (parent, ...a) => line(parent, s => text(s, ...a))
 // An amount with a small yellow sign on the same baseline.
-function amount(parent, n, size, sign) {
+function amount(parent, n, size, sign, hex = C.ink) {
   const s = parent.addStack()
   s.layoutHorizontally()
   s.bottomAlignContent()
-  text(s, n === null ? "–" : (Math.round(n) < 0 ? "−" : "") + money(n), size, C.ink, "bold")
+  text(s, n === null ? "–" : (Math.round(n) < 0 ? "−" : "") + money(n), size, n === null ? C.ink : hex, "bold")
   if (n === null) return
   s.addSpacer(size > 24 ? 5 : 3)
   const u = s.addStack()
@@ -345,7 +351,7 @@ function hero(w, d, size, under) {
   const used = Math.round(d.n.credit || 0), words = (s, big) => {
     text(s, "Credit used", big - 2.5, C.dim, "semibold")
     s.addSpacer(5)
-    text(s, money(used), big, C.ink, "bold")
+    text(s, money(used), big, C.spent, "bold")
   }
   const s = w.addStack()
   s.layoutHorizontally()
@@ -359,19 +365,34 @@ function hero(w, d, size, under) {
   c.setPadding(0, 6, (size - 15) * 0.24, 0) // on the baseline of the balance
   words(c, 15)
 }
-function cards(parent, periods, full, low) {
-  const s = row(parent), cw = Math.floor((full - 16) / 3)
+function cards(parent, { periods, income }, full, low) {
+  const s = row(parent), cw = Math.floor((full - 16) * 0.312), wide = full - 16 - 2 * cw // the month has more to show
   s.spacing = 8
   for (const p of periods) {
     const c = s.addStack(), diff = p.was === null || p.now === null ? null : Math.round(p.now) - Math.round(p.was)
     c.layoutVertically()
-    c.size = new Size(cw, low ? 74 : 86)
+    c.size = new Size(p === periods[2] ? wide : cw, low ? 74 : 86)
     c.backgroundColor = col(C.card)
     c.cornerRadius = 13
     c.setPadding(low ? 5 : 7, 10, low ? 5 : 7, 6)
     lineText(c, p.name, low ? 11 : 11.5, C.dim, "semibold")
-    line(c, r => amount(r, p.now, low ? 18 : 20, 12))
+    line(c, r => amount(r, p.now, low ? 18 : 20, 12, C.spent))
     if (!low) c.addSpacer(2)
+    // The month also shows what came in, so its comparison takes one line.
+    if (p === periods[2] && income !== null) {
+      line(c, r => {
+        text(r, (Math.round(income) ? "+" : "") + money(income), low ? 12.5 : 14, C.came, "bold")
+        r.addSpacer(3)
+        text(r, "income", low ? 10 : 10.5, C.dim)
+      })
+      line(c, r => {
+        if (diff === null) return text(r, " ", low ? 10 : 10.5, C.dim)
+        text(r, diff ? (diff > 0 ? "+" : "−") + money(diff) : "Same", low ? 10 : 10.5, !diff ? C.dim : diff > 0 ? C.more : C.less, "semibold")
+        r.addSpacer(3)
+        text(r, "vs " + p.than.slice(0, 3), low ? 10 : 10.5, C.dim)
+      })
+      continue
+    }
     lineText(c, diff === null ? " " : diff ? (diff > 0 ? "+" : "−") + money(diff) : "Same", low ? 12.5 : 14, !diff ? C.dim : diff > 0 ? C.more : C.less, "bold")
     lineText(c, diff === null ? " " : "vs " + p.than, low ? 10 : 10.5, C.dim)
   }
@@ -394,10 +415,10 @@ function groupRows(parent, groups, full, count, h) {
     text(words, name, 13, C.ink, "semibold")
     words.addSpacer()
     const dc = canvas(bar, 7)
-    fillRect(dc, 0, 0, Math.max(7, bar * sum / most), 7, 3.5, C.on)
+    fillRect(dc, 0, 0, Math.max(7, bar * sum / most), 7, 3.5, C.spent)
     s.addImage(dc.getImage()).imageSize = new Size(bar, 7)
     s.addSpacer()
-    text(s, money(sum), 13.5, C.ink, "bold")
+    text(s, money(sum), 13.5, C.spent, "bold")
   }
 }
 
@@ -432,18 +453,25 @@ function buildWidget(family, d, now) {
       text(s, p.name, 12, C.dim, "semibold")
       s.addSpacer(4)
       s.addSpacer()
-      amount(s, p.now, 14.5, 11)
+      amount(s, p.now, narrow ? 12.5 : 14.5, 11, C.spent)
+    }
+    if (d.n.income !== null) {
+      const s = row(w)
+      text(s, "Income", 12, C.dim, "semibold")
+      s.addSpacer(4)
+      s.addSpacer()
+      amount(s, d.n.income, narrow ? 12.5 : 14.5, 11, C.came)
     }
     return root
   }
   hero(w, d, family === "medium" ? (low ? 26 : 30) : low ? 34 : 40)
   if (family === "medium") {
     w.addSpacer()
-    cards(w, d.n.periods, full, low)
+    cards(w, d.n, full, low)
     return root
   }
   w.addSpacer(low ? 4 : 6)
-  cards(w, d.n.periods, full, low)
+  cards(w, d.n, full, low)
   w.addSpacer()
   const box = w.addStack(), bh = narrow ? 64 : low ? 76 : 88
   box.size = new Size(full, bh)
