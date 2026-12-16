@@ -2,7 +2,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-16.4"
+const VERSION = "2026-12-16.5"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -17,7 +17,7 @@ const col = (hex, a = 1) => new Color(hex, a)
 
 // ---------- storage, only on this iPhone ----------
 const fm = FileManager.local(), at = name => fm.joinPath(fm.libraryDirectory(), name)
-const cachePath = at("mono-cache.json"), choicePath = at("mono-cards.json"), ranPath = at("mono-widget-ran")
+const cachePath = at("mono-cache.json"), choicePath = at("mono-cards.json"), ranPath = at("mono-widget-ran"), rulesPath = at("mono-transfers.json")
 function readFile(path, empty) {
   try { return fm.fileExists(path) ? JSON.parse(fm.readString(path)) : empty } catch (e) { return empty }
 }
@@ -25,10 +25,11 @@ const readCache = () => readFile(cachePath, {})
 const writeCache = c => fm.writeString(cachePath, JSON.stringify(c))
 const readChoice = () => readFile(choicePath, null) // the ids of the cards that count
 const writeChoice = ids => fm.writeString(choicePath, JSON.stringify(ids))
+const readRules = () => readFile(rulesPath, {}) // {name of a transfer: true if it is own money, false if it counts}
 const readToken = () => (Keychain.contains(TOKEN) ? Keychain.get(TOKEN) : null)
 function forget() {
   if (Keychain.contains(TOKEN)) Keychain.remove(TOKEN)
-  for (const p of [cachePath, choicePath, ranPath]) if (fm.fileExists(p)) fm.remove(p)
+  for (const p of [cachePath, choicePath, ranPath, rulesPath]) if (fm.fileExists(p)) fm.remove(p)
 }
 
 // ---------- days in Kyiv ----------
@@ -75,8 +76,9 @@ async function readCards(token) {
   const j = await ask("/personal/client-info", token)
   if (!j || !Array.isArray(j.accounts)) throw new Error("monobank sent no cards")
   return {
-    cards: j.accounts.map(a => ({ id: a.id, type: a.type, cur: a.currencyCode, raw: a.balance, own: a.balance - (a.creditLimit || 0), pan: ((a.maskedPan || [])[0] || a.iban || "").slice(-4) })),
+    cards: j.accounts.map(a => ({ id: a.id, type: a.type, cur: a.currencyCode, raw: a.balance, own: a.balance - (a.creditLimit || 0), pan: ((a.maskedPan || [])[0] || a.iban || "").slice(-4), iban: a.iban })),
     jars: (j.jars || []).map(x => x.title).filter(t => t && t.trim().length > 1),
+    boxes: (j.jars || []).map(x => ({ id: x.id, cur: x.currencyCode, raw: x.balance })),
   }
 }
 async function readRates() {
@@ -86,13 +88,16 @@ async function readRates() {
 }
 
 // ---------- reading purchases ----------
-// Kept of each: [id, time in seconds, amount, amount in the purchase's currency, kind of shop (MCC), sign].
+// Kept of each: [id, time in seconds, amount, amount in the purchase's currency, kind of shop (MCC), sign, and of a transfer its name].
 const OWN = 1, CANCELLED = 2, FROM_FOP = 3
-const SHAPE = 2 // what is kept of a purchase. This month is read again once if it was kept by an older version.
-function signOf(x, jars) {
+const SHAPE = 3 // what is kept of a purchase. Both months are read again once if they were kept by an older version.
+const nameOf = x => (x.description || "").replace(/^від:?\s+/i, "").replace(/\s+/g, " ").trim() || "Transfer"
+function signOf(x, jars, cards) {
   const d = x.description || ""
   if (/^скасування/i.test(d)) return CANCELLED
   if (!TRANSFER.has(x.mcc)) return 0
+  const other = x.counterIban && cards.find(c => c.iban === x.counterIban)
+  if (other) return x.amount > 0 && other.type === "fop" ? FROM_FOP : OWN
   if (/^(на|з|зі|із) .*(картк|рахун)/i.test(d) && /(чорн|біл|платин|залізн|iron|жовт|дитяч|доларов|євро|валютн|фоп|єпідтримк)/i.test(d)) return x.amount > 0 && /фоп/i.test(d) ? FROM_FOP : OWN
   return jars.some(t => d.includes(t)) && /[«"“]|банк[аиуі]|поповнення|накопичен/i.test(d) ? OWN : 0
 }
@@ -112,9 +117,19 @@ function nextReads(cache, cards, now) {
       jobs.push([f && f.n >= TRIES ? 4 : order, f ? f.at : since, c, k])
     }
     if (!cur || cur.hole) add(0, t.at || 0, month)
-    else if (t.raw !== c.raw || cur.v !== SHAPE) add(1, t.at || 0, month)
+    else if (t.raw !== c.raw) add(1, t.at || 0, month)
+    else if (cur.v !== SHAPE) add(1.5, t.at || 0, month)
     if (!old || old.hole || old.upto < dayStart(month)) add(2, t.at || 0, before)
+    else if (old.v !== SHAPE) add(2.2, t.at || 0, before)
     if (cur && !cur.hole && t.raw === c.raw && now - cur.upto > 12 * HOUR) add(3, cur.upto, month)
+  }
+  // Transfers nothing explains yet: perhaps the money went to a jar or a card that was not chosen. Those are read too, only to find out.
+  const unknown = allMoney(cache, cards, [before, month]).filter(x => x.name && !x.own && !x.side && !(x.name in readRules()))
+  if (unknown.length) for (const c of sidesOf(cache, cards)) for (const [k, order, end] of [[month, 2.4, now], [before, 2.6, dayStart(month)]]) {
+    const t = (cache.tx || {})[c.id] || { m: {} }, m = t.m[k], f = failed(t, k)
+    const newest = unknown.reduce((n, x) => (x.t < end && x.t >= dayStart(k) ? Math.max(n, x.t) : n), 0)
+    if (!newest || (m && !m.hole && (m.upto >= Math.min(end, newest + 5 * MIN) || (k === month && t.raw === c.raw)))) continue
+    if (!f || f.n < TRIES || now - f.at >= 12 * HOUR) jobs.push([f && f.n >= TRIES ? 4 : order, f ? f.at : t.at || 0, c, k])
   }
   return jobs.sort((a, b) => a[0] - b[0] || a[1] - b[1])
 }
@@ -138,7 +153,7 @@ async function readPart(cache, token, card, first, now) {
   if (!Array.isArray(list)) throw new Error("monobank sent no purchases")
   const oldest = list.reduce((n, x) => Math.min(n, x.time), to), cut = list.length >= PAGE_OF && oldest > from && oldest < to, read = cut ? oldest : from
   const all = new Map(m.x.filter(x => x[1] < read || x[1] > to).map(x => [x[0], x]))
-  for (const x of list) all.set(x.id, [x.id, x.time, x.amount, x.operationAmount, x.mcc, signOf(x, cache.jars || [])])
+  for (const x of list) all.set(x.id, [x.id, x.time, x.amount, x.operationAmount, x.mcc, signOf(x, cache.jars || [], cache.cards || []), ...(TRANSFER.has(x.mcc) ? [nameOf(x)] : [])])
   m.x = [...all.values()]
   if (!m.hole) m.upto = over ? end : now
   m.v = SHAPE
@@ -151,6 +166,8 @@ async function readPart(cache, token, card, first, now) {
   if (!last || last.balance === card.raw || t.tried === card.raw) t.raw = card.raw
   t.tried = card.raw
 }
+// The other cards and the jars. Their money is not counted.
+const sidesOf = (cache, cards) => [...(cache.cards || []).filter(c => !cards.some(x => x.id === c.id)), ...(cache.boxes || [])]
 const chosen = (cache, choice) => (cache.cards || []).filter(c => !choice || choice.includes(c.id))
 
 // One round: the balance, the rates if there is a foreign card, and one month of one card. Each only if monobank allows it already.
@@ -177,10 +194,11 @@ async function sync(cache, token) {
   }
   const job = nextReads(cache, cards, now)[0]
   if (job && due(cache.monthAsked)) ok = await step("monthAsked", () => readMonth(cache, token, job[2], job[3], now)) && ok
-  // Only this month and the last one are kept, and only of the cards that count.
+  const kept = [...cards, ...sidesOf(cache, cards)]
+  // Only this month and the last one are kept.
   const month = firstDay(dayKey(now)), keep = [month, lastMonth(month)]
   for (const [id, t] of Object.entries(cache.tx || {})) {
-    if (!cards.some(c => c.id === id)) delete cache.tx[id]
+    if (!kept.some(c => c.id === id)) delete cache.tx[id]
     else for (const part of [t.m, t.bad || {}]) for (const k of Object.keys(part)) if (!keep.includes(k)) delete part[k]
   }
   writeCache(cache)
@@ -211,6 +229,30 @@ GROUPS.forEach(([name, , codes]) => codes.forEach(c => { groupOf[c] = name }))
 const SYMBOL = { Other: "ellipsis", ...Object.fromEntries(GROUPS.map(([name, symbol]) => [name, symbol])) }
 
 // ---------- numbers ----------
+// Everything that was read, and whether it only moved between own cards and jars. side: from a card that does not count, or a jar.
+function allMoney(cache, counted, months) {
+  const all = [], rules = readRules(), withFop = counted.some(c => c.type === "fop")
+  for (const [side, list] of [[false, counted], [true, sidesOf(cache, counted)]]) for (const c of list) for (const k of months) {
+    const m = ((cache.tx || {})[c.id] || { m: {} }).m[k]
+    if (m) for (const [, t, amount, inOther, mcc, sign, name] of m.x) {
+      if (side && !TRANSFER.has(mcc)) continue
+      all.push({ side, fop: c.type === "fop", card: c.id, cur: c.cur, t: t * 1000, amount, inOther, mcc, name, own: sign === OWN || (sign === FROM_FOP && withFop), back: sign === CANCELLED })
+    }
+  }
+  // Money from one's own card or jar to another leaves and arrives within minutes. It is neither spending nor income.
+  // Only money from a FOP that does not count stays income.
+  const arrived = all.filter(x => x.amount > 0 && TRANSFER.has(x.mcc))
+  for (const x of all) {
+    if (x.amount >= 0 || !TRANSFER.has(x.mcc)) continue
+    const y = arrived.find(y => !y.pair && y.card !== x.card && Math.abs(y.t - x.t) <= 5 * MIN &&
+      ((y.cur === x.cur && y.amount === -x.amount) || y.amount === Math.abs(x.inOther) || Math.abs(y.inOther) === -x.amount))
+    if (!y) continue
+    x.own = y.pair = true
+    if (!(x.side && x.fop)) y.own = true
+  }
+  for (const x of all) if (x.name && x.name in rules) x.own = rules[x.name]
+  return all
+}
 function numbers(cache, choice, now) {
   const cards = chosen(cache, choice), rate = cur => (cur === UAH ? 1 : (cache.rates || {})[cur])
   // raw: what can be spent, with the credit that is left. own: the same without the credit limit, so below 0 it is credit in use.
@@ -225,19 +267,7 @@ function numbers(cache, choice, now) {
   })
   const ready = has(month), readyOld = ready && has(before, true)
 
-  const all = [], withFop = counted.some(c => c.type === "fop")
-  for (const c of counted) for (const k of [before, month]) {
-    const m = tx[c.id] && tx[c.id].m[k]
-    if (m) for (const [, t, amount, inOther, mcc, sign] of m.x) all.push({ card: c.id, cur: c.cur, t: t * 1000, amount, inOther, mcc, own: sign === OWN || (sign === FROM_FOP && withFop), back: sign === CANCELLED })
-  }
-  // Money from one of these cards to another leaves and arrives within minutes. It is not spending.
-  const arrived = all.filter(x => x.amount > 0 && TRANSFER.has(x.mcc))
-  for (const x of all) {
-    if (x.amount >= 0 || x.own || !TRANSFER.has(x.mcc)) continue
-    const y = arrived.find(y => !y.own && y.card !== x.card && Math.abs(y.t - x.t) <= 5 * MIN &&
-      ((y.cur === x.cur && y.amount === -x.amount) || y.amount === Math.abs(x.inOther) || Math.abs(y.inOther) === -x.amount))
-    if (y) x.own = y.own = true
-  }
+  const all = allMoney(cache, counted, [before, month]).filter(x => !x.side)
   const spent = [], came = []
   for (const x of all) {
     if (x.own) continue
@@ -270,7 +300,15 @@ function numbers(cache, choice, now) {
   const groups = {}
   if (ready) for (const x of spent) if (x.t >= dayStart(month)) groups[x.group] = (groups[x.group] || 0) + x.uah
   const income = ready ? came.reduce((n, x) => n + (x.t >= dayStart(month) ? x.uah : 0), 0) : null
-  return { total, credit, income, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: nextReads(cache, cards, now).filter(j => j[0] === 0 || j[0] === 2).length }
+  const transfers = {}, jobs = nextReads(cache, cards, now)
+  for (const x of all) if (x.name && x.t >= dayStart(month)) {
+    const g = transfers[x.name] = transfers[x.name] || { name: x.name, n: 0, out: 0, came: 0, own: 0 }, uah = x.amount / 100 * (rate(x.cur) || 0)
+    g.n++
+    if (uah < 0) g.out -= uah
+    else g.came += uah
+    if (x.own) g.own++
+  }
+  return { total, credit, income, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: jobs.filter(j => j[0] === 0 || j[0] === 2).length, checks: jobs.filter(j => j[0] % 1).length, transfers }
 }
 const money = n => String(Math.abs(Math.round(n))).replace(/\B(?=(\d{3})+$)/g, " ")
 
@@ -415,10 +453,10 @@ function groupRows(parent, groups, full, count, h) {
     text(words, name, 13, C.ink, "semibold")
     words.addSpacer()
     const dc = canvas(bar, 7)
-    fillRect(dc, 0, 0, Math.max(7, bar * sum / most), 7, 3.5, C.spent)
+    fillRect(dc, 0, 0, Math.max(7, bar * sum / most), 7, 3.5, C.on)
     s.addImage(dc.getImage()).imageSize = new Size(bar, 7)
     s.addSpacer()
-    text(s, money(sum), 13.5, C.spent, "bold")
+    text(s, money(sum), 13.5, C.ink, "bold")
   }
 }
 
@@ -436,7 +474,7 @@ function buildWidget(family, d, now) {
   root.setPadding(0, 0, 0, 0)
   root.url = `scriptable:///run/${encodeURIComponent(Script.name())}${d.refused ? "" : "?show=" + family}`
   // Until everything is read, monobank is asked again as soon as it allows.
-  root.refreshAfterDate = new Date(now + (d.n.left ? 1.5 : REFRESH_MIN) * MIN)
+  root.refreshAfterDate = new Date(now + (d.n.left || d.n.checks ? 1.5 : REFRESH_MIN) * MIN)
   w.layoutVertically()
   w.setPadding(14, 16, 14, 16)
   w.backgroundColor = col(C.bg, 0.01) // not seen, but makes the gaps tappable too
@@ -502,7 +540,8 @@ async function loadData() {
       : !cache.seen ? ["No answer yet", C.dim]
       : old > 2 * HOUR ? [(old > DAY ? dayKey(cache.seen).slice(8) + " " + monthName(dayKey(cache.seen)).slice(0, 3) + " " : "") + clock(cache.seen), C.dim]
         : justTapped && old < 2 * MIN ? ["✓ " + clock(cache.seen), C.less]
-          : n.ready && n.out ? [`${n.out} card${n.out > 1 ? "s" : ""} not read`, C.dim] : null,
+          : n.ready && n.out ? [`${n.out} card${n.out > 1 ? "s" : ""} not read`, C.dim]
+            : n.ready && n.checks ? ["Checking transfers", C.dim] : null,
     fresh: cache.seen !== before,
   }
 }
@@ -673,18 +712,56 @@ async function present(family) {
   const w = buildWidget(family, await loadData(), Date.now())
   await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : w.presentLarge())
 }
+// Transfers of this month by name. A tap says whether a name is own money. It is remembered.
+async function transfersList() {
+  const table = new UITable(), cache = readCache()
+  table.showSeparators = true
+  const draw = () => {
+    const n = numbers(cache, readChoice(), Date.now()), list = Object.values(n.transfers).sort((a, b) => b.out + b.came - a.out - a.came)
+    table.removeAllRows()
+    const top = new UITableRow()
+    top.height = 76
+    const lead = top.addText("Transfers this month", list.length ? "Tap one that is your own money, and it won't count as spending or income." : "None were read yet. Tap the widget, wait a minute and look again.")
+    lead.titleFont = Font.boldSystemFont(20)
+    lead.subtitleFont = Font.systemFont(13)
+    table.addRow(top)
+    for (const g of list) {
+      const own = g.own === g.n, r = new UITableRow()
+      r.height = 60
+      r.dismissOnSelect = false
+      const sums = [g.out >= 0.5 ? "−" + money(g.out) : "", g.came >= 0.5 ? "+" + money(g.came) : ""].filter(Boolean).join("  ")
+      const a = r.addText(g.name, `${sums || "0"} ₴${g.n > 1 ? `, ${g.n} transfers` : ""}`), b = r.addText(own ? "Own money" : g.own ? "Partly own" : "Counts")
+      a.widthWeight = 70
+      b.widthWeight = 30
+      a.titleFont = Font.semiboldSystemFont(16)
+      a.subtitleFont = Font.systemFont(13)
+      b.rightAligned()
+      b.titleFont = Font.semiboldSystemFont(14)
+      b.titleColor = own ? Color.gray() : Color.orange()
+      r.onSelect = () => {
+        fm.writeString(rulesPath, JSON.stringify({ ...readRules(), [g.name]: !own }))
+        draw()
+      }
+      table.addRow(r)
+    }
+    table.reload()
+  }
+  draw()
+  await table.present()
+}
 async function menu() {
   for (;;) {
     const m = new Alert(), refused = !!readCache().refused
     m.title = "Mono"
     if (refused) m.message = "monobank doesn't accept the token any more."
-    const items = [["Show the widget", "large"], ["Update", "update"], ["Choose cards", "cards"], ["New token", "token"], ["Forget everything", "forget"]]
+    const items = [["Show the widget", "large"], ["Transfers", "transfers"], ["Update", "update"], ["Choose cards", "cards"], ["New token", "token"], ["Forget everything", "forget"]]
     items.forEach(([label]) => m.addAction(label))
     m.addCancelAction("Close")
     const i = await m.present()
     if (i === -1) return
     const what = items[i][1]
     if (what === "large") { await present(what); continue }
+    if (what === "transfers") { await transfersList(); continue }
     if (what === "update") { if (await update()) return; continue } // the menu of the old version ends here
     if (what === "forget") return forget()
     return await setup(what)
