@@ -2,7 +2,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-16.2"
+const VERSION = "2026-12-16.3"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -211,7 +211,9 @@ const SYMBOL = { Other: "ellipsis", ...Object.fromEntries(GROUPS.map(([name, sym
 // ---------- numbers ----------
 function numbers(cache, choice, now) {
   const cards = chosen(cache, choice), rate = cur => (cur === UAH ? 1 : (cache.rates || {})[cur])
-  const total = cards.length && cards.every(c => rate(c.cur) || !c.own) ? cards.reduce((n, c) => n + c.own * (rate(c.cur) || 0), 0) / 100 : null
+  // raw: what can be spent, with the credit that is left. own: the same without the credit limit, so below 0 it is credit in use.
+  const sumOf = f => (cards.length && cards.every(c => rate(c.cur) || !c.raw) ? cards.reduce((n, c) => n + f(c) * (rate(c.cur) || 0), 0) / 100 : null)
+  const total = sumOf(c => c.raw), credit = sumOf(c => Math.max(0, -c.own))
   const today = dayKey(now), month = firstDay(today), before = lastMonth(month), tx = cache.tx || {}
   const read = c => { const m = tx[c.id] && tx[c.id].m[month]; return !!m && !m.hole }
   const out = cards.filter(c => !read(c) && leftOut(tx[c.id], month)), counted = cards.filter(c => !out.includes(c))
@@ -262,7 +264,7 @@ function numbers(cache, choice, now) {
   })
   const groups = {}
   if (ready) for (const x of spent) if (x.t >= dayStart(month)) groups[x.group] = (groups[x.group] || 0) + x.uah
-  return { total, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: nextReads(cache, cards, now).filter(j => j[0] === 0 || j[0] === 2).length }
+  return { total, credit, periods, days, groups: Object.entries(groups).filter(g => g[1] >= 1).sort((a, b) => b[1] - a[1]), ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: nextReads(cache, cards, now).filter(j => j[0] === 0 || j[0] === 2).length }
 }
 const money = n => String(Math.abs(Math.round(n))).replace(/\B(?=(\d{3})+$)/g, " ")
 
@@ -334,12 +336,28 @@ function amount(parent, n, size, sign) {
   u.setPadding(0, 0, (size - sign) * 0.24, 0)
   text(u, "₴", sign, C.on, "bold")
 }
-function hero(w, d, size) {
+// What can be spent, and smaller, the credit in use: on the same line, or under it in the small widget.
+function hero(w, d, size, under) {
   const top = row(w)
   text(top, "Balance", 13, C.dim, "semibold")
   top.addSpacer()
   if (d.note) text(top, d.note[0], 12, d.note[1], "semibold")
-  line(w, s => amount(s, d.n.total, size, Math.round(size * 0.6)))
+  const used = Math.round(d.n.credit || 0), words = (s, big) => {
+    text(s, "Credit used", big - 2.5, C.dim, "semibold")
+    s.addSpacer(5)
+    text(s, money(used), big, C.ink, "bold")
+  }
+  const s = w.addStack()
+  s.layoutHorizontally()
+  s.bottomAlignContent()
+  amount(s, d.n.total, size, Math.round(size * 0.6))
+  s.addSpacer()
+  if (!used) return
+  if (under) return line(w, r => words(r, 13.5))
+  const c = s.addStack()
+  c.bottomAlignContent()
+  c.setPadding(0, 6, (size - 15) * 0.24, 0) // on the baseline of the balance
+  words(c, 15)
 }
 function cards(parent, periods, full, low) {
   const s = row(parent), cw = Math.floor((full - 16) / 3)
@@ -407,7 +425,7 @@ function buildWidget(family, d, now) {
   const size = Device.screenSize(), sw = Math.min(size.width, size.height), narrow = sw <= 375, low = sw < 428
   const full = narrow ? 286 : sw >= 440 && sw < 600 ? 344 : sw >= 428 && sw < 600 ? 330 : 304
   if (family === "small") {
-    hero(w, d, low ? 24 : 27)
+    hero(w, d, low ? 24 : 27, true)
     w.addSpacer()
     for (const p of d.n.periods) {
       const s = row(w)
@@ -507,8 +525,8 @@ function view(S) {
     "Create a token there and copy it",
     "Come back here and tap <strong>Paste the token</strong><small>If iPhone asks, allow pasting. The token stays in this iPhone's Keychain. Don't send it to anyone.</small>"]) + bad +
     `<div class="push"></div><button class="go" data-do="paste"${S.busy ? " disabled" : ""}>${S.busy ? "Connecting…" : "Paste the token"}</button>`
-  if (S.stage === "cards") return head(2, "Which cards count?", "Their sum is your balance, without credit limits. Purchases from these cards are your spending.") +
-    `<div class="card">${S.cards.map(c => `<button class="row" data-do="card" data-v="${esc(c.id)}" aria-pressed="${S.use.includes(c.id)}"><span class="tick${S.use.includes(c.id) ? "" : " no"}">✓</span><span>${esc(TYPES[c.type] || c.type)} ${esc(c.pan)}</span><em>${c.own < 0 ? "−" : ""}${money(c.own / 100)} ${SIGNS[c.cur] || ""}</em></button>`).join("")}</div>` + bad +
+  if (S.stage === "cards") return head(2, "Which cards count?", "Their sum is your balance, with the credit you can still use. Purchases from these cards are your spending.") +
+    `<div class="card">${S.cards.map(c => `<button class="row" data-do="card" data-v="${esc(c.id)}" aria-pressed="${S.use.includes(c.id)}"><span class="tick${S.use.includes(c.id) ? "" : " no"}">✓</span><span>${esc(TYPES[c.type] || c.type)} ${esc(c.pan)}</span><em>${c.raw < 0 ? "−" : ""}${money(c.raw / 100)} ${SIGNS[c.cur] || ""}</em></button>`).join("")}</div>` + bad +
     `<div class="push"></div><button class="go" data-do="use"${S.use.length ? "" : " disabled"}>Next</button>`
   if (S.stage === "widget") return head(3, "Add the widget", "The last step, on your Home Screen.") + steps([
     "Press and hold an empty spot on your Home Screen until the icons shake",
