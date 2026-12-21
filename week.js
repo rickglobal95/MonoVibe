@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.4"
+const VERSION = "2026-12-22.5"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -303,16 +303,16 @@ function numbers(cache, choice, now) {
   const ready = has(month), readyOld = ready && has(before, true)
 
   const all = allMoney(cache, counted, yearOf(month)).filter(x => !x.side)
-  const spent = [], came = []
-  for (const x of all) {
-    if (x.own) continue
-    const group = groupOf[x.mcc] || "Other"
-    if (isIncome(x.amount, x.mcc, x.sign)) {
-      came.push({ t: x.t, uah: x.amount / 100 * (rate(x.cur) || 0) })
-      continue
-    }
-    spent.push({ t: x.t, uah: -x.amount / 100 * (rate(x.cur) || 0), group })
+  // This counts spending, so money that comes in is left out. Money back from a shop makes the purchase itself smaller, on the day of the purchase.
+  const names = readNames(), nameFor = x => (x.name || (names[x.id] || [])[1] || "").replace(/^скасування( списання)?\.?\s*/i, "").trim()
+  const bought = all.filter(x => !x.own && x.amount < 0)
+  for (const x of all.filter(x => !x.own && x.amount > 0 && !isIncome(x.amount, x.mcc, x.sign)).sort((a, b) => a.t - b.t)) {
+    const name = nameFor(x).toLowerCase(), rest = y => -y.amount - (y.back || 0)
+    const fits = name ? bought.filter(y => y.cur === x.cur && y.t <= x.t && rest(y) >= x.amount && nameFor(y).toLowerCase() === name).sort((a, b) => b.t - a.t) : []
+    const y = fits.find(y => rest(y) === x.amount) || fits[0]
+    if (y) y.back = (y.back || 0) + x.amount
   }
+  const spent = bought.map(x => ({ t: x.t, uah: (-x.amount - (x.back || 0)) / 100 * (rate(x.cur) || 0), group: groupOf[x.mcc] || "Other", name: nameFor(x) }))
   const sum = (from, to) => spent.reduce((n, x) => n + (x.t >= from && x.t < to ? x.uah : 0), 0)
 
   // The same part of yesterday, last week and last month: until the same time of day.
@@ -327,19 +327,17 @@ function numbers(cache, choice, now) {
     const known = from >= dayStart(month) ? ready : readyOld, knownOld = oldFrom >= dayStart(month) ? ready : readyOld
     return { name, than, now: known ? sum(from, soon) : null, was: known && knownOld ? sum(oldFrom, oldTo) : null }
   })
-  // The purchases of a day by name, the newest first. Money that came in stands apart.
-  const names = readNames()
+  // The purchases of a day by name, the biggest first.
   const listOf = (from, to) => {
     const by = {}
-    for (const x of all) {
-      if (x.own || x.t < from || x.t >= to) continue
-      const came = isIncome(x.amount, x.mcc, x.sign), group = groupOf[x.mcc] || "Other", name = x.name || (names[x.id] || [])[1] || group, key = (came ? "+" : "-") + name.toLowerCase()
-      const g = by[key] = by[key] || { name, group, t: 0, n: 0, uah: 0 }
-      if (x.t > g.t) Object.assign(g, { t: x.t, name, group })
-      if (came || x.amount < 0) g.n++
-      g.uah -= x.amount / 100 * (rate(x.cur) || 0)
+    for (const x of spent) {
+      if (x.t < from || x.t >= to || x.uah < 0.5) continue
+      const name = x.name || x.group, key = name.toLowerCase(), g = by[key] = by[key] || { name, group: x.group, t: 0, n: 0, uah: 0 }
+      if (x.t > g.t) Object.assign(g, { t: x.t, name, group: x.group })
+      g.n++
+      g.uah += x.uah
     }
-    return Object.values(by).filter(g => Math.round(g.uah)).sort((a, b) => b.t - a.t)
+    return Object.values(by).sort((a, b) => b.uah - a.uah || b.t - a.t)
   }
   const days = Array.from({ length: 7 }, (_, i) => {
     const key = addDays(week, i), from = dayStart(key)
@@ -513,7 +511,7 @@ function weekView(root, d, { full, low, narrow }) {
     s.addSpacer(7)
     text(s, g.n > 1 ? "×" + g.n : clock(g.t), 10.5, C.dim)
     s.addSpacer()
-    text(s, (g.uah < 0 ? "+" : "") + money(g.uah), 13.5, g.uah < 0 ? C.came : C.ink, "bold")
+    text(s, money(g.uah), 13.5, C.ink, "bold")
   }
   box.addSpacer()
   if (!long) return
@@ -524,7 +522,7 @@ function weekView(root, d, { full, low, narrow }) {
   s.addSpacer(31)
   text(s, rest.length ? `${rest.length} more` : "Back to the first", 12, C.on, "semibold")
   s.addSpacer()
-  if (rest.length) text(s, money(rest.reduce((n, g) => n + Math.max(0, g.uah), 0)), 12.5, C.dim, "bold")
+  if (rest.length) text(s, money(rest.reduce((n, g) => n + g.uah, 0)), 12.5, C.dim, "bold")
 }
 
 function message(words) {
