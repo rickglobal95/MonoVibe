@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.8"
+const VERSION = "2026-12-22.9"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -25,8 +25,8 @@ function readFile(path, empty) {
 const readCache = () => readFile(cachePath, { broken: fm.fileExists(cachePath) })
 const writeCache = c => { if (!c.broken) fm.writeString(cachePath, JSON.stringify(c)) } // Mono may be writing it right now: then nothing is changed
 const editsPath = at("mono-week-cats.json")
-// What the user changed. own: [{name, icon}]. always: {shop: category}, one: {id: [time, category]}. off and offOne: the same for what does not count.
-const readEdits = () => ({ own: [], always: {}, one: {}, off: {}, offOne: {}, ...readFile(editsPath, {}) })
+// What the user changed. own: [{name, icon}]. always: {shop: category}, one: {id: [time, category]}. off and offOne: the same for what does not count. emoji: {category: emoji}; an own category has it as its icon.
+const readEdits = () => ({ own: [], always: {}, one: {}, off: {}, offOne: {}, emoji: {}, ...readFile(editsPath, {}) })
 const readNames = () => readFile(namesPath, {}) // {id of a purchase: [time, shop]}
 const readChoice = () => readFile(choicePath, null) // the ids of the cards that count
 const writeChoice = ids => fm.writeString(choicePath, JSON.stringify(ids))
@@ -252,7 +252,10 @@ const SYMBOL = { Other: "ellipsis", Installments: "calendar", ...Object.fromEntr
 
 // The categories to choose from, with the user's own at the end.
 const BASE = ["Groceries", "Cafes", "Transport", "Home", "Bills", "Installments", "Health", "Beauty", "Shopping", "Fun", "Travel", "Education", "Charity", "Cash", "Transfers"]
+const FIRST = { ...SYMBOL }
+const isEmoji = s => /[^\x00-\x7F]/.test(s) || /^[0-9#*]\uFE0F?\u20E3$/.test(s)
 function categories(edits) {
+  Object.assign(SYMBOL, FIRST, edits.emoji)
   edits.own.forEach((o, i) => { SYMBOL[o.name] = o.icon; COLOR[o.name] = OWN_COLORS[i % OWN_MOST] })
   return [...BASE, ...edits.own.map(o => o.name)]
 }
@@ -549,17 +552,14 @@ function weekView(root, d, { full, low, narrow }) {
   if (!cat && list.length) title.addSpacer(side) // over the sums below, which have an arrow beside them
   if (!list.length) lineText(v, day.today ? "Nothing yet" : "Nothing spent", 13, C.dim)
   for (const g of list.slice(page * per, page * per + per)) {
-    const s = row(v), dot = s.addStack(), sym = SFSymbol.named(SYMBOL[g.group]) || SFSymbol.named("ellipsis")
+    const s = row(v), dot = s.addStack()
     s.size = new Size(full, rh)
     s.backgroundColor = clear
     dot.size = new Size(22, 22)
     dot.cornerRadius = 11
     dot.backgroundColor = col(C.track)
     dot.centerAlignContent()
-    sym.applySemiboldWeight()
-    const i = dot.addImage(sym.image)
-    i.imageSize = new Size(12, 12)
-    i.tintColor = col(C.on)
+    symbol(dot, SYMBOL[g.group] || "ellipsis", 12, C.on)
     s.addSpacer(9)
     if (cat) {
       const room = narrow ? 18 : 24
@@ -621,6 +621,10 @@ const signed = n => (n === null ? "–" : (Math.round(n) < 0 ? "−" : "") + mon
 const fitted = (s, w) => w / s.length / 0.6 // the text size with which a word fills this width
 const cut = (s, n) => (s.length > n ? s.slice(0, n - 1).trim() + "…" : s)
 function symbol(parent, name, size, hex) {
+  if (isEmoji(name)) {
+    text(parent, name, Math.round(size * 0.82), "#FFFFFF")
+    return parent.addSpacer(2)
+  }
   const sym = SFSymbol.named(name) || SFSymbol.named("ellipsis")
   sym.applySemiboldWeight()
   const i = parent.addImage(sym.image)
@@ -636,12 +640,13 @@ function box(parent, w, h, hex, r, ...pad) {
   return s
 }
 const id = (...a) => a.map(x => encodeURIComponent(x)).join(":")
-// The bigger the sum, the bigger the tile, but the smallest can still be read and tapped. Every tile is close to a square.
-function mosaic(parent, tiles, w, h, draw) {
-  const G = 5, all = tiles.reduce((n, t) => n + t.v, 0), v = tiles.map(t => Math.max(t.v / all, 0.055)), sum = v.reduce((a, b) => a + b, 0)
-  const fill = (s, list, w, h) => {
-    const flat = w <= h, side = flat ? w : h, area = list.reduce((n, t) => n + t.a, 0), scale = w * h / area
-    const worst = r => { const s = r.reduce((n, t) => n + t.a * scale, 0); return Math.max(...r.map(t => Math.max(side * side * t.a * scale / s / s, s * s / side / side / (t.a * scale)))) }
+// The bigger the sum, the bigger the tile, but the smallest can still be read and tapped. Tiles are a little wider than high.
+// For tiles too narrow for their sums it tries bigger ones, and says false when nothing fits.
+function mosaic(parent, tiles, w, h, fits, draw, force) {
+  const G = 5, WIDE = 1.35, all = tiles.reduce((n, t) => n + t.v, 0) || 1
+  const fill = (s, list, w, h, draw) => {
+    const flat = w <= h * WIDE, side = flat ? w : h, area = list.reduce((n, t) => n + t.a, 0), scale = w * h / area
+    const worst = r => { const s = r.reduce((n, t) => n + t.a * scale, 0); return Math.max(...r.map(t => { const deep = s / side, long = t.a * scale / deep, k = (flat ? long / deep : deep / long) / WIDE; return Math.max(k, 1 / k) })) }
     let n = 1
     while (n < list.length && worst(list.slice(0, n + 1)) <= worst(list.slice(0, n))) n++
     const now = list.slice(0, n), rest = list.slice(n), some = now.reduce((k, t) => k + t.a, 0), deep = rest.length ? Math.round((flat ? h : w) * some / area) : flat ? h : w
@@ -658,12 +663,19 @@ function mosaic(parent, tiles, w, h, draw) {
     })
     if (!rest.length) return
     s.addSpacer(G)
-    fill(s.addStack(), rest, flat ? w : w - deep, flat ? h - deep : h)
+    fill(s.addStack(), rest, flat ? w : w - deep, flat ? h - deep : h, draw)
   }
+  const shares = least => { const v = tiles.map(t => Math.max(t.v / all, least)), sum = v.reduce((a, b) => a + b, 0); return tiles.map((t, i) => ({ ...t, a: v[i] / sum })) }
+  const dry = { addStack: () => dry, addSpacer() {}, layoutVertically() {}, layoutHorizontally() {} }
+  const least = [0.055, 0.07, 0.085, 0.1, 0.12].find(x => { let ok = true; fill(dry, shares(x), w + G, h + G, (_, t, w, h) => { if (!fits(t, w, h)) ok = false }); return ok })
+  if (!least && !force) return false
   const s = parent.addStack()
   s.size = new Size(w, h)
-  fill(s, tiles.map((t, i) => ({ ...t, a: v[i] / sum })), w + G, h + G)
+  fill(s, shares(least || 0.055), w + G, h + G, draw)
+  return true
 }
+// Room for the sum in a size that can be read, with the icon beside it in a low tile.
+const tileFits = (t, w, h) => h >= 30 && w >= 44 && w - (h < 76 ? 18 : 22) - (h < 56 ? 25 : 0) >= digitsWidth(signed(t.uah)) * 14
 function tile(parent, t, w, h, tap) {
   const thin = h < 56, slim = h < 76, px = slim ? 9 : 11, s = box(parent, w, h, t.hex, Math.min(17, h / 3), slim ? 7 : 10, px, slim ? 7 : 11, px), room = w - 2 * px, hex = t.white ? T.ink : T.dark, sum = signed(t.uah)
   onTap(s, `${t.name} ${sum}`, tap)
@@ -671,15 +683,15 @@ function tile(parent, t, w, h, tap) {
   if (thin) {
     s.centerAlignContent()
     if (t.icon) symbol(s, t.icon, 14, hex)
-    s.addSpacer(5)
-    const n = Math.min(size, (room - 21) / digitsWidth(sum)), z = Math.min(12, fitted(t.name, room - 27 - digitsWidth(sum) * n))
-    if (z >= 9) text(s, t.name, z, hex, "semibold")
+    if (t.icon) s.addSpacer(5)
+    const n = Math.min(size, (room - 21) / digitsWidth(sum)), left = room - (t.icon ? 29 : 6) - digitsWidth(sum) * n, name = t.short && fitted(t.name, left) < 9 ? t.short : t.name, z = Math.min(12, fitted(name, left))
+    if (z >= 9) text(s, name, z, hex, "semibold")
     s.addSpacer()
     return digits(s, sum, n, hex)
   }
   s.layoutVertically()
   // Without room for both, the icon goes first. In the narrowest tiles only the icon stays.
-  const both = Math.min(14, fitted(t.name, room - 20)), alone = Math.min(11, fitted(t.name, room)), top = row(s)
+  const both = Math.min(14, fitted(t.name, room - 23)), alone = Math.min(11, fitted(t.name, room)), top = row(s)
   if (t.icon && (both >= 9.5 || alone < 9)) symbol(top, t.icon, both >= 9.5 ? both + 3 : 16, hex)
   if (t.icon && both >= 9.5) top.addSpacer(5)
   if (both >= 9.5 || alone >= 9 || !t.icon) text(top, t.name, both >= 9.5 ? both : Math.max(9, alone), hex, "semibold")
@@ -690,11 +702,11 @@ function tile(parent, t, w, h, tap) {
   low.addSpacer()
 }
 function dayPillar(x, most, on, w, h) {
-  const dc = canvas(w, h), v = Math.round(x.uah || 0), bh = v ? Math.max(3, v / most * (h - 41)) : 0
+  const dc = canvas(w, h), v = Math.round(x.uah || 0), bh = v ? Math.max(3, v / most * (h - 45)) : 0
   fillRect(dc, 0, 0, w, h, 12, on ? T.on : T.box)
-  fillRect(dc, 5, h - 23 - bh, w - 10, bh, 5, on ? T.ink : T.bar)
-  if (v) write(dc, v < 100000 ? money(v) : short(v), 0, h - 23 - bh - 14.5, w, 10, T.ink, "semibold")
-  write(dc, x.name[0], 0, h - 19.5, w, 12, x.today ? T.lime : T.ink, "semibold")
+  fillRect(dc, 5, h - 25 - bh, w - 10, bh, 6, on ? T.ink : T.bar)
+  if (v) write(dc, v < 100000 ? money(v) : short(v), 0, h - 25 - bh - 16, w, w < 42 || v > 99999 ? 10 : 11.5, T.ink, "semibold")
+  write(dc, x.name[0], 0, h - 21, w, 13, x.today ? T.lime : T.ink, "semibold")
   return dc.getImage()
 }
 function toggle(parent, words, on, w, h, tap) {
@@ -746,7 +758,7 @@ function tallView(root, d, { full, low, narrow, inner }) {
   const bought = n.ready && st.buy && day.key === st.key ? n.find(day.key, st.cat, st.buy) : null
   if (bought) return choose(v, d, bought, day, { full, high: inner - 76, low })
 
-  const title = box(v, full, 28), strip = narrow ? 104 : low ? 124 : 150, high = inner - 76 - 28 - 7 - 8 - strip, whole = day.key === "week"
+  const title = box(v, full, 28), whole = day.key === "week"
   title.centerAlignContent()
   text(title, label, 16, T.ink, "semibold")
   title.addSpacer(8)
@@ -763,24 +775,29 @@ function tallView(root, d, { full, low, narrow, inner }) {
   digits(pill, signed(n.periods[1].now), 16, whole ? T.dark : T.ink)
   v.addSpacer(7)
 
+  // The week gets more room than the mosaic. An open category takes some of it for its list.
+  const sums = {}
+  for (const g of day.list) sums[g.group] = (sums[g.group] || 0) + g.uah
+  const open = n.ready && !!sums[st.cat] && day.key === st.key, both = inner - 76 - 28 - 7 - 8, strip = Math.round(both * (open ? 0.33 : 0.55)), high = both - strip
   const say = words => {
     const s = box(v, full, high, T.box, 17, 14, 16, 14, 16)
     s.layoutVertically()
     lineText(s, words, 14, T.dim, "semibold")
     s.addSpacer()
   }
-  const sums = {}
-  for (const g of day.list) sums[g.group] = (sums[g.group] || 0) + g.uah
   if (!n.ready) say(n.out && n.out === n.all ? "monobank gives no purchases now" : "Reading your purchases" + (n.all > 1 ? `, ${n.read} of ${n.all}` : ""))
   else if (!day.list.length) say(day.today ? "Nothing yet" : "Nothing spent")
-  else if (sums[st.cat] && day.key === st.key) inside(v, d, day, st.cat, sums[st.cat], { full, high, low, narrow })
+  else if (open) inside(v, d, day, st.cat, sums[st.cat], { full, high, low, narrow })
   else {
-    const list = Object.entries(sums).sort((a, b) => b[1] - a[1]), most = narrow ? 9 : low ? 11 : 12, long = list.length > most, per = long ? most - 1 : most, page = long && st.key === day.key && (st.page || 0) * per < list.length ? st.page || 0 : 0
-    const rest = list.slice((page + 1) * per), size = x => Math.pow(x, 0.62)
-    const tiles = list.slice(page * per, page * per + per).map(([name, uah]) => ({ name, uah, v: size(uah), hex: COLOR[name] || COLOR.Other, icon: SYMBOL[name] || "ellipsis", tap: id("day", day.key, 0, name) }))
-    const others = (page ? list.slice(0, per) : rest).reduce((k, x) => k + x[1], 0)
-    if (long) tiles.push({ name: rest.length ? rest.length + " more" : "Back", uah: rest.length ? rest.reduce((k, x) => k + x[1], 0) : others, v: 0, hex: T.on, white: true, tap: id("day", day.key, rest.length ? page + 1 : 0) })
-    mosaic(v, tiles, full, high, (s, t, w, h) => tile(s, t, w, h, t.tap))
+    const list = Object.entries(sums).sort((a, b) => b[1] - a[1]), size = x => Math.pow(x, 0.62)
+    // As many categories as fit. The others are one tap away.
+    for (let most = Math.min(low ? 8 : 10, list.length); ; most--) {
+      const long = list.length > most, per = long ? most - 1 : most, page = long && st.key === day.key && (st.page || 0) * per < list.length ? st.page || 0 : 0, rest = list.slice((page + 1) * per), last = most <= 4
+      const tiles = list.slice(page * per, page * per + per).map(([name, uah]) => ({ name, uah, v: size(uah), hex: COLOR[name] || COLOR.Other, icon: SYMBOL[name] || "ellipsis", tap: id("day", day.key, 0, name) }))
+      const others = (page ? list.slice(0, per) : rest).reduce((k, x) => k + x[1], 0)
+      if (long) tiles.push({ name: rest.length ? rest.length + " more" : "Back", short: rest.length ? "+" + rest.length : "‹", uah: rest.length ? rest.reduce((k, x) => k + x[1], 0) : others, v: 0, hex: T.on, white: true, tap: id("day", day.key, rest.length ? page + 1 : 0) })
+      if (mosaic(v, tiles, full, high, tileFits, (s, t, w, h) => tile(s, t, w, h, t.tap), last)) break
+    }
   }
   v.addSpacer(8)
 
@@ -795,21 +812,28 @@ function tallView(root, d, { full, low, narrow, inner }) {
 }
 // One category fills the mosaic: what was bought, the biggest first.
 function inside(v, d, day, cat, sum, { full, high, low, narrow }) {
-  const s = box(v, full, high, COLOR[cat] || COLOR.Other, 17, 12, 15, 8, 15), w = full - 30, big = narrow ? 44 : 56, top = s.addStack()
+  const s = box(v, full, high, COLOR[cat] || COLOR.Other, 17, 12, 15, 8, 15), w = full - 30, big = narrow ? 44 : 56
   s.layoutVertically()
+  const line = s.addStack()
+  line.spacing = 10
+  const top = box(line, w - 50, Math.ceil(35 + CAP * big + 3), COLOR[cat] || COLOR.Other), pic = box(line, 40, 40, "#FFFFFF", 20)
+  line.layoutHorizontally()
+  line.topAlignContent()
   top.layoutVertically()
-  top.backgroundColor = col(COLOR[cat] || COLOR.Other)
   onTap(top, "Back", id("day", day.key, 0))
-  const head = box(top, w, 26)
+  pic.backgroundColor = col("#FFFFFF", 0.35)
+  pic.centerAlignContent()
+  pic.url = `scriptable:///run/${encodeURIComponent(Script.name())}?edit=${encodeURIComponent(cat)}`
+  symbol(pic, SYMBOL[cat] || "ellipsis", 23, T.dark)
+  const head = box(top, w - 50, 26)
   head.centerAlignContent()
   text(head, "‹", 19, T.dark, "semibold")
   head.addSpacer(8)
   text(head, cat, 17, T.dark, "semibold")
   head.addSpacer()
-  symbol(head, SYMBOL[cat] || "ellipsis", 23, T.dark)
   top.addSpacer(9)
   const sumRow = row(top), words = signed(sum)
-  digits(sumRow, words, Math.min(big, w / digitsWidth(words)), T.dark)
+  digits(sumRow, words, Math.min(big, (w - 50) / digitsWidth(words)), T.dark)
   sumRow.addSpacer()
   s.addSpacer(11)
   const list = day.list.filter(g => g.group === cat), rh = 32, fit = Math.floor((high - 20 - 26 - 20 - CAP * big - 3) / (rh + 1.5)), long = list.length > fit, per = long ? fit - 1 : fit
@@ -1179,10 +1203,42 @@ async function share() {
     await say("Sharing is on", n ? `${n} operations now. The file renews by itself.` : "The file appears after the next sync.")
   } catch (e) { await say("Could not share", `${e.message}\n\nCheck that iCloud Drive is on for Scriptable.`) }
 }
-// A new category: its name and icon. After a tap on "New" in the widget, the purchase that was open goes there.
-const ICONS = ["pawprint.fill", "figure.and.child.holdinghands", "gift.fill", "dumbbell.fill", "tshirt.fill", "hammer.fill", "leaf.fill", "book.fill", "fuelpump.fill", "wineglass.fill", "birthday.cake.fill", "bicycle", "camera.fill", "music.note", "star.fill"]
+// A category's name and emoji, on a page inside Scriptable. Gives {name, icon}, {delete: true} or null, and a way to say that it is done.
+const EMOJI = "🛒 🥐 🍎 🥩 🍫 ☕️ 🍔 🍕 🍣 🍷 🍺 🚕 🚗 ⛽️ 🚆 🚲 🛴 ✈️ 🏖️ 🏨 🏠 🛋️ 🔧 🪴 🧹 💡 📱 💧 🔥 📺 💊 🩺 🦷 🏋️ 🧘 💄 💅 💇 👕 👟 🛍️ 📦 🎁 🎮 🎬 🎵 📚 🎓 🐶 🐱 👶 👪 ❤️ 💸 💳 🏦 🧾 ⭐️".split(" ")
+async function categoryPage({ title, lead, name, icon, color, first }) {
+  const w = new WebView(), now = isEmoji(icon || "") ? icon : ""
+  await w.loadHTML(PAGE(`<style>input[type=text]{width:100%;height:54px;border:0;border-radius:14px;background:#1A2431;color:#fff;font:600 18px -apple-system,system-ui;padding:0 16px}h3{font:600 15px -apple-system,system-ui;color:#9AA7B8;margin:22px 0 9px}
+.see{display:flex;align-items:center;gap:14px;background:${color};color:#0A0A0D;border-radius:18px;padding:0 18px;height:76px;font:700 20px -apple-system,system-ui;margin-bottom:18px}.see b{font-size:34px;font-weight:400}.see span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.em{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin-top:10px}.em button{height:50px;border:0;border-radius:13px;background:#1A2431;font-size:26px;padding:0}.em .on{box-shadow:0 0 0 3px #FFD166}
+.foot{position:sticky;bottom:0;background:linear-gradient(#10161F00,#10161F 22%);padding:26px 0 6px;margin-top:auto}.plain{display:block;width:100%;height:46px;border:0;background:none;font:600 16px -apple-system,system-ui;color:#FF7B6B;margin-top:4px}.plain.y{color:#FFD166}</style>
+<h2>${esc(title)}</h2><p class="lead">${esc(lead)}</p><div class="see"><b id="e"></b><span id="t"></span></div>
+${name === null ? "" : `<input type="text" id="n" maxlength="14" placeholder="Name" aria-label="Name" autocomplete="off" value="${esc(name)}">`}
+<h3>Emoji</h3><input type="text" id="k" placeholder="Any emoji from your keyboard" aria-label="Any emoji from your keyboard" autocomplete="off"><div class="em">${EMOJI.map(x => `<button type="button" data-e="${x}">${x}</button>`).join("")}</div>
+${first ? `<button class="plain y" type="button" data-e="">Use the first icon</button>` : ""}${first === false ? `<button class="plain" type="button" data-do="delete">Delete this category</button>` : ""}
+<div class="foot"><button class="go" id="s" data-do="save">Save</button></div><script>
+(function(){var q=function(x){return document.querySelector(x)},n=q("#n"),k=q("#k"),s=q("#s"),icon=${JSON.stringify(now)},fixed=${JSON.stringify(name === null ? title : "").replace(/</g, "\\u003c")}
+function up(){var t=n?n.value.trim():fixed;q("#e").textContent=icon;q("#t").textContent=t||"Name";s.disabled=!t${name === "" ? "||!icon" : ""};s.dataset.v=JSON.stringify({name:t,icon:icon});document.querySelectorAll(".em button").forEach(function(b){b.className=b.dataset.e===icon?"on":""})}
+if(n)n.addEventListener("input",up)
+k.addEventListener("input",function(){var all=window.Intl&&Intl.Segmenter?Array.from(new Intl.Segmenter().segment(k.value),function(x){return x.segment}):Array.from(k.value),e=all.filter(function(x){return /\\p{Extended_Pictographic}|\\p{Regional_Indicator}|\\u20E3/u.test(x)}).pop();k.value=e||"";if(e){icon=e;k.blur()}up()})
+document.addEventListener("click",function(x){var b=x.target.closest("[data-e]");if(b){icon=b.dataset.e;k.value="";up()}})
+up()})()
+</script>`))
+  const tap = w.evaluateJavaScript("mono.next(completion)", true).catch(e => ({ problem: e })), closed = w.present(true).then(() => null)
+  const answer = await Promise.race([closed, tap])
+  if (!answer) return null
+  if (answer.problem) { await closed; throw answer.problem }
+  const t = typeof answer === "string" ? JSON.parse(answer) : answer
+  return {
+    ...(t.do === "delete" ? { delete: true } : JSON.parse(t.v)),
+    done: async (head, words) => {
+      await w.evaluateJavaScript(`mono.show(${JSON.stringify(`<h2>${esc(head)}</h2><p class="lead">${esc(words)}</p>`).replace(/</g, "\\u003c")}, true); 0`)
+      await closed
+    },
+  }
+}
+// After a tap on "New" in the widget, the purchase that was open goes to the new category.
 async function newCategory(open) {
-  const edits = readEdits(), cats = categories(edits)
+  const edits = readEdits(), cats = categories(edits), shop = (open && open.buy) || ""
   if (edits.own.length >= OWN_MOST) {
     const a = new Alert()
     a.title = `${OWN_MOST} own categories at most`
@@ -1191,31 +1247,34 @@ async function newCategory(open) {
     await a.present()
     return
   }
-  const icons = ICONS.map(name => {
-    const sym = SFSymbol.named(name)
-    if (!sym) return ""
-    sym.applyFont(Font.systemFont(40))
-    return `<label><input type="radio" name="i" value="${name}"><i style="-webkit-mask-image:url(data:image/png;base64,${Data.fromPNG(sym.image).toBase64String()})"></i></label>`
-  }).join("")
-  const w = new WebView()
-  await w.loadHTML(PAGE(`<style>input[type=text]{width:100%;height:54px;border:0;border-radius:14px;background:#1A2431;color:#fff;font:600 18px -apple-system,system-ui;padding:0 16px;margin-bottom:22px}.ic{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}.ic label{height:58px;border-radius:14px;background:#1A2431;display:grid;place-items:center;position:relative}.ic input{position:absolute;opacity:0}.ic i{width:27px;height:27px;background:#FFD166;-webkit-mask:center/contain no-repeat}.ic label:has(:checked){background:#FFD166}.ic label:has(:checked) i{background:#10161F}</style>
-<h2>New category</h2><p class="lead">${open && open.buy ? "For " + esc(open.buy) : "Choose a name and an icon."}</p><input type="text" id="n" maxlength="14" placeholder="Name" aria-label="Name" autocomplete="off"><div class="ic">${icons}</div><button class="go" id="s" style="margin-top:22px" data-do="save" disabled>Save</button><script>
-(function(){var n=document.querySelector("#n"),s=document.querySelector("#s"),r=document.querySelector(".ic input");if(r)r.checked=true
-function up(){var c=document.querySelector(".ic input:checked");s.disabled=!n.value.trim();s.dataset.v=JSON.stringify({name:n.value.trim(),icon:c?c.value:"star.fill"})}
-document.addEventListener("input",up);document.addEventListener("change",up);up()})()
-</script>`))
-  const tap = w.evaluateJavaScript("mono.next(completion)", true).catch(e => ({ problem: e })), closed = w.present(true).then(() => null)
-  const answer = await Promise.race([closed, tap])
-  if (!answer) return
-  if (answer.problem) { await closed; throw answer.problem }
-  const t = typeof answer === "string" ? JSON.parse(answer) : answer, { name, icon } = JSON.parse(t.v), had = cats.find(c => shopKey(c) === shopKey(name)), to = had || name.slice(0, 14)
-  if (!had) writeEdits({ ...edits, own: [...edits.own, { name: to, icon }] }, Date.now())
-  if (open && open.buy) {
+  const got = await categoryPage({ title: "New category", lead: shop ? "For " + shop : "Choose a name and an emoji.", name: "", icon: "", color: OWN_COLORS[edits.own.length] })
+  if (!got) return
+  const had = cats.find(c => shopKey(c) === shopKey(got.name)), to = had || got.name.slice(0, 14)
+  if (!had) writeEdits({ ...edits, own: [...edits.own, { name: to, icon: got.icon }] }, Date.now())
+  if (shop) {
     change(numbers(readCache(), readChoice(), Date.now()), open, open.always !== false, { to }, Date.now())
     fm.writeString(dayPath, JSON.stringify({ key: open.key, page: 0, at: Date.now() }))
   }
-  await w.evaluateJavaScript(`mono.show(${JSON.stringify(`<h2>${esc(to)}</h2><p class="lead">${had ? "You have it already." : "Saved."} ${open && open.buy ? `${esc(open.buy)} is there now. Go to your Home Screen and tap the arrow ‹ in the widget.` : "It is in the list when you tap a purchase in the widget."}</p>`).replace(/</g, "\\u003c")}, true); 0`)
-  await closed
+  await got.done(to, (had ? "You have it already. " : "Saved. ") + (shop ? `${shop} is there now. Go to your Home Screen and tap the arrow ‹ in the widget.` : "It is in the list when you tap a purchase in the widget."))
+}
+// Another emoji for any category. An own one can also be renamed or deleted.
+async function editCategory(cat) {
+  const edits = readEdits(), cats = [...categories(edits), "Other"], own = edits.own.find(o => o.name === cat)
+  if (!cats.includes(cat)) return
+  const got = await categoryPage({ title: cat, lead: own ? "Another name or emoji." : "Another emoji.", name: own ? cat : null, icon: SYMBOL[cat], color: COLOR[cat], first: !own })
+  if (!got) return
+  if (got.delete) {
+    swap(cat, null)
+    return await got.done("Deleted", "Its purchases are back in their first categories. Tap the balance in the widget to see it.")
+  }
+  if (own) {
+    if (got.icon) own.icon = got.icon
+  } else if (got.icon) edits.emoji[cat] = got.icon
+  else delete edits.emoji[cat]
+  writeEdits(edits, Date.now())
+  const taken = own && cats.some(c => c !== cat && shopKey(c) === shopKey(got.name)), to = own && !taken ? got.name.slice(0, 14) : cat
+  if (to !== cat) swap(cat, to)
+  await got.done(to, (taken ? `The name ${got.name} is taken, so it stays ${cat}. ` : "Saved. ") + "Tap the balance in the widget to see it.")
 }
 // Another name for an own category, or none: then its purchases go back to where they were.
 function swap(from, to) {
@@ -1227,27 +1286,28 @@ function swap(from, to) {
 }
 async function categoriesMenu() {
   for (;;) {
-    const a = new Alert(), edits = readEdits(), own = edits.own.map(o => o.name), changed = [edits.always, edits.one, edits.off, edits.offOne].some(x => Object.keys(x).length)
-    a.title = "Categories"
-    a.message = own.length ? "Tap your category to rename or delete it." : "To change a category, tap a purchase in the widget."
-    const items = [...own, "New category", ...(changed ? ["What I changed"] : [])]
-    items.forEach(x => a.addAction(x))
-    a.addCancelAction("Back")
-    const i = await a.present()
-    if (i === -1) return
-    if (i === own.length) { await newCategory(null); continue }
-    if (i > own.length) { await changesList(); continue }
-    const b = new Alert()
-    b.title = own[i]
-    b.message = "Deleted, its purchases go back to their first categories."
-    b.addTextField("Name", own[i])
-    b.addAction("Rename")
-    b.addDestructiveAction("Delete")
-    b.addCancelAction("Cancel")
-    const j = await b.present()
-    if (j === 1) swap(own[i], null)
-    const name = j === 0 ? (b.textFieldValue(0) || "").trim().slice(0, 14) : ""
-    if (name && !categories(edits).some(c => c !== own[i] && shopKey(c) === shopKey(name))) swap(own[i], name)
+    // The list closes first, then the page opens.
+    const edits = readEdits(), table = new UITable(), changed = [edits.always, edits.one, edits.off, edits.offOne].some(x => Object.keys(x).length)
+    let next = null
+    table.showSeparators = true
+    const add = (name, right, go) => {
+      const r = new UITableRow(), a = r.addText(name), b = r.addText(right)
+      r.height = 52
+      a.widthWeight = 72
+      b.widthWeight = 28
+      a.titleFont = Font.semiboldSystemFont(17)
+      b.rightAligned()
+      b.titleFont = Font.systemFont(isEmoji(right) && right.length < 9 ? 26 : 14)
+      b.titleColor = Color.gray()
+      r.onSelect = () => { next = go }
+      table.addRow(r)
+    }
+    add("New category", "+", () => newCategory(null))
+    if (changed) add("What I changed", "", changesList)
+    for (const c of [...categories(edits), "Other"]) add(c, isEmoji(SYMBOL[c]) ? SYMBOL[c] : "Emoji", () => editCategory(c))
+    await table.present()
+    if (!next) return
+    await next()
   }
 }
 // What was changed for each shop. A tap takes a change back.
@@ -1324,6 +1384,7 @@ if (config.runsInWidget) {
     Script.setWidget(message("Open Scriptable and run Mono Week to set it up"))
   }
 } else if (isSetUp() && (args.queryParameters || {}).new) await newCategory(readFile(dayPath, null))
+else if (isSetUp() && (args.queryParameters || {}).edit) await editCategory(args.queryParameters.edit)
 else if (tappedSize()) await present(tappedSize())
 else if (isSetUp() && fm.fileExists(ranPath)) await menu()
 else await setup()
