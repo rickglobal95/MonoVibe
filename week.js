@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.5"
+const VERSION = "2026-12-22.6"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -243,7 +243,7 @@ const GROUPS = [
 ]
 const groupOf = {}
 GROUPS.forEach(([name, , codes]) => codes.forEach(c => { groupOf[c] = name }))
-const SYMBOL = { Other: "ellipsis", ...Object.fromEntries(GROUPS.map(([name, symbol]) => [name, symbol])) }
+const SYMBOL = { Other: "ellipsis", Installments: "calendar", ...Object.fromEntries(GROUPS.map(([name, symbol]) => [name, symbol])) }
 
 // ---------- numbers ----------
 // Money back from a shop makes the spending smaller. Other money that comes in is income.
@@ -312,7 +312,12 @@ function numbers(cache, choice, now) {
     const y = fits.find(y => rest(y) === x.amount) || fits[0]
     if (y) y.back = (y.back || 0) + x.amount
   }
-  const spent = bought.map(x => ({ t: x.t, uah: (-x.amount - (x.back || 0)) / 100 * (rate(x.cur) || 0), group: groupOf[x.mcc] || "Other", name: nameFor(x) }))
+  // Payments in parts arrive as transfers. They get a group of their own, and the name of the shop or the thing.
+  const PART = /^(щомісячний платіж|погашення наступного платежу|платіж)\s+/i
+  const spent = bought.map(x => {
+    const part = TRANSFER.has(x.mcc) && PART.test(nameFor(x)), name = part ? nameFor(x).replace(PART, "").replace(/[\s_-]*monomarket$/i, "") : nameFor(x)
+    return { t: x.t, uah: (-x.amount - (x.back || 0)) / 100 * (rate(x.cur) || 0), group: part ? "Installments" : groupOf[x.mcc] || "Other", name: part ? name.charAt(0).toUpperCase() + name.slice(1) : name }
+  })
   const sum = (from, to) => spent.reduce((n, x) => n + (x.t >= from && x.t < to ? x.uah : 0), 0)
 
   // The same part of yesterday, last week and last month: until the same time of day.
@@ -332,7 +337,7 @@ function numbers(cache, choice, now) {
     const by = {}
     for (const x of spent) {
       if (x.t < from || x.t >= to || x.uah < 0.5) continue
-      const name = x.name || x.group, key = name.toLowerCase(), g = by[key] = by[key] || { name, group: x.group, t: 0, n: 0, uah: 0 }
+      const name = x.name || x.group, key = x.group + name.toLowerCase(), g = by[key] = by[key] || { name, group: x.group, t: 0, n: 0, uah: 0 }
       if (x.t > g.t) Object.assign(g, { t: x.t, name, group: x.group })
       g.n++
       g.uah += x.uah
@@ -448,22 +453,19 @@ function weekView(root, d, { full, low, narrow }) {
   hero(top, d, narrow ? 28 : low ? 32 : 36)
   v.addSpacer(7)
 
-  const c = v.addStack(), high = narrow ? 104 : low ? 112 : 124, bh = high - 38, [today, week] = d.n.periods
+  const c = v.addStack(), high = narrow ? 104 : low ? 112 : 124, bh = high - 38, week = d.n.periods[1]
   c.layoutVertically()
   c.size = new Size(full, high)
   c.backgroundColor = col(C.card)
   c.cornerRadius = 13
   c.setPadding(8, 8, 5, 8)
-  const head = row(c), figure = p => {
-    text(head, p.name, 12, C.dim, "semibold")
-    head.addSpacer(6)
-    text(head, p.now === null ? "–" : money(p.now), 18, p.now === null ? C.ink : C.spent, "bold")
-  }
+  const head = row(c)
   head.setPadding(0, 2, 0, 2)
   if (!d.refused) onTap(head, "Refresh", "refresh")
-  figure(today)
+  text(head, week.name, 12, C.dim, "semibold")
+  head.addSpacer(6)
+  text(head, week.now === null ? "–" : money(week.now), 18, week.now === null ? C.ink : C.spent, "bold")
   head.addSpacer()
-  figure(week)
   c.addSpacer()
   if (!d.n.ready) {
     lineText(c, d.n.out && d.n.out === d.n.all ? "monobank gives no purchases now" : "Reading your purchases" + (d.n.all > 1 ? `, ${d.n.read} of ${d.n.all}` : ""), 13, C.dim)
@@ -482,21 +484,34 @@ function weekView(root, d, { full, low, narrow }) {
     b.addImage(dayBar(x, most, on, bw, bh)).imageSize = new Size(bw, bh)
     if (x.uah !== null) onTap(b, x.name, `day:${x.key}:0`)
   }
-  v.addSpacer(8)
 
-  const fit = narrow ? 4 : low ? 5 : 6, long = day.list.length > fit, per = long ? fit - 1 : fit, page = long && d.day.page * per < day.list.length ? d.day.page : 0
-  const box = v.addStack(), rh = 24
-  box.layoutVertically()
-  refresh(box)
-  const title = row(box)
-  text(title, day.today ? "Today" : day.name, 12, C.dim, "semibold")
+  // The day by category. A tap on a category lists what was bought, a tap on the line above goes back.
+  const sums = {}
+  for (const g of day.list) sums[g.group] = (sums[g.group] || 0) + g.uah
+  const cat = sums[d.day.cat] ? d.day.cat : "", list = cat ? day.list.filter(g => g.group === cat) : Object.entries(sums).map(([group, uah]) => ({ group, uah })).sort((a, b) => b.uah - a.uah)
+  const rh = 24, side = 14, fit = narrow ? 4 : low ? 5 : 6, long = list.length > fit, per = long ? fit - 1 : fit, page = long && d.day.page * per < list.length ? d.day.page : 0
+  const go = (n, group) => `day:${day.key}:${n}${group ? ":" + group : ""}`, label = day.today ? "Today" : day.name
+  const title = row(v)
+  title.setPadding(8, 0, 2, 0)
+  title.backgroundColor = clear
+  if (cat) {
+    onTap(title, "Back", go(0))
+    text(title, "‹", 15, C.on, "bold")
+    title.addSpacer(5)
+  } else if (!d.refused) onTap(title, "Refresh", "refresh")
+  text(title, label, 12, C.dim, "semibold")
+  if (cat) {
+    title.addSpacer(7)
+    text(title, cat, 12.5, C.ink, "semibold")
+  }
   title.addSpacer()
-  if (!day.today) text(title, money(day.uah), 13.5, C.spent, "bold")
-  box.addSpacer(2)
-  if (!day.list.length) lineText(box, day.today ? "Nothing yet" : "Nothing spent", 13, C.dim)
-  for (const g of day.list.slice(page * per, page * per + per)) {
-    const s = row(box), dot = s.addStack(), sym = SFSymbol.named(SYMBOL[g.group]) || SFSymbol.named("ellipsis")
+  text(title, money(cat ? sums[cat] : day.uah), 13.5, C.spent, "bold")
+  if (!cat && list.length) title.addSpacer(side) // over the sums below, which have an arrow beside them
+  if (!list.length) lineText(v, day.today ? "Nothing yet" : "Nothing spent", 13, C.dim)
+  for (const g of list.slice(page * per, page * per + per)) {
+    const s = row(v), dot = s.addStack(), sym = SFSymbol.named(SYMBOL[g.group]) || SFSymbol.named("ellipsis")
     s.size = new Size(full, rh)
+    s.backgroundColor = clear
     dot.size = new Size(22, 22)
     dot.cornerRadius = 11
     dot.backgroundColor = col(C.track)
@@ -506,23 +521,42 @@ function weekView(root, d, { full, low, narrow }) {
     i.imageSize = new Size(12, 12)
     i.tintColor = col(C.on)
     s.addSpacer(9)
-    const room = narrow ? 18 : 24
-    text(s, g.name.length > room ? g.name.slice(0, room - 1).trim() + "…" : g.name, 13, C.ink, "semibold")
-    s.addSpacer(7)
-    text(s, g.n > 1 ? "×" + g.n : clock(g.t), 10.5, C.dim)
+    if (cat) {
+      const room = narrow ? 18 : 24
+      text(s, g.name.length > room ? g.name.slice(0, room - 1).trim() + "…" : g.name, 13, C.ink, "semibold")
+      s.addSpacer(7)
+      text(s, g.n > 1 ? "×" + g.n : clock(g.t), 10.5, C.dim)
+      s.addSpacer()
+      text(s, money(g.uah), 13.5, C.ink, "bold")
+      continue
+    }
+    onTap(s, g.group, go(0, g.group))
+    const words = s.addStack(), bar = full - 22 - 9 - 84 - 60 - side, dc = canvas(bar, 7)
+    words.size = new Size(84, 0)
+    text(words, g.group, 13, C.ink, "semibold")
+    words.addSpacer()
+    fillRect(dc, 0, 0, Math.max(7, bar * g.uah / list[0].uah), 7, 3.5, C.on)
+    s.addImage(dc.getImage()).imageSize = new Size(bar, 7)
     s.addSpacer()
     text(s, money(g.uah), 13.5, C.ink, "bold")
+    const arrow = s.addStack()
+    arrow.size = new Size(side, rh)
+    arrow.centerAlignContent()
+    arrow.addSpacer()
+    text(arrow, "›", 14, C.dim, "semibold")
   }
-  box.addSpacer()
-  if (!long) return
-  const rest = day.list.slice((page + 1) * per), s = row(v)
-  s.size = new Size(full, rh)
-  s.backgroundColor = clear
-  onTap(s, rest.length ? "More" : "Back", `day:${day.key}:${rest.length ? page + 1 : 0}`)
-  s.addSpacer(31)
-  text(s, rest.length ? `${rest.length} more` : "Back to the first", 12, C.on, "semibold")
-  s.addSpacer()
-  if (rest.length) text(s, money(rest.reduce((n, g) => n + g.uah, 0)), 12.5, C.dim, "bold")
+  if (long) {
+    const rest = list.slice((page + 1) * per), s = row(v)
+    s.size = new Size(full, rh)
+    s.backgroundColor = clear
+    onTap(s, rest.length ? "More" : "Back to the first", go(rest.length ? page + 1 : 0, cat))
+    s.addSpacer(31)
+    text(s, rest.length ? `${rest.length} more` : "Back to the first", 12, C.on, "semibold")
+    s.addSpacer()
+    if (rest.length) text(s, money(rest.reduce((n, g) => n + g.uah, 0)), 12.5, C.dim, "bold")
+    if (!cat) s.addSpacer(side)
+  }
+  v.addSpacer()
 }
 
 function message(words) {
@@ -567,8 +601,8 @@ function buildWidget(family, d, now) {
 // ---------- one run ----------
 async function loadData() {
   const token = readToken(), cache = readCache(), action = (config.runsInWidget && args.widgetAction && args.widgetAction.id) || ""
-  const before = cache.seen, chose = /^day:([\d-]{10}):(\d+)$/.exec(action), tapped = !!action && !chose
-  if (chose) fm.writeString(dayPath, JSON.stringify({ key: chose[1], page: Number(chose[2]), at: Date.now() }))
+  const before = cache.seen, chose = /^day:([\d-]{10}):(\d+)(?::([A-Za-z]+))?$/.exec(action), tapped = !!action && !chose
+  if (chose) fm.writeString(dayPath, JSON.stringify({ key: chose[1], page: Number(chose[2]), cat: chose[3], at: Date.now() }))
   // A chosen day is shown at once from what is on this iPhone. The script runs again for the new picture, so that run asks nothing either.
   const day = readFile(dayPath, { at: 0 }), since = Date.now() - day.at
   if (token && !cache.broken && !(chose || (config.runsInWidget && !action && since >= 0 && since < 8000))) {
