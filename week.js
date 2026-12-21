@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.9"
+const VERSION = "2026-12-23.1"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -95,8 +95,8 @@ const OWN = 1, CANCELLED = 2, FROM_FOP = 3
 const SHAPE = 3 // what is kept of a purchase. Both months are read again once if they were kept by an older version.
 const nameOf = x => (x.description || "").replace(/^від:?\s+/i, "").replace(/\s+/g, " ").trim() || "Transfer"
 const shopOf = x => (x.description || "").replace(/^скасування\.?\s*/i, "").replace(/\s+/g, " ").trim()
-// Mono does not keep the shops' names, so a month with purchases of this week or this month without a name is read again.
-const namesFrom = now => Math.min(dayStart(monday(dayKey(now))), dayStart(firstDay(dayKey(now))))
+// Mono does not keep the shops' names, so this month and the last one are read again if a purchase has none.
+const namesFrom = now => dayStart(lastMonth(firstDay(dayKey(now))))
 const nameless = (m, names, now) => m.x.some(x => x[1] * 1000 >= namesFrom(now) && !TRANSFER.has(x[4]) && !(x[0] in names))
 function signOf(x, jars, cards) {
   const d = x.description || ""
@@ -163,7 +163,7 @@ async function readPart(cache, token, card, first, now) {
   for (const x of list) all.set(x.id, [x.id, x.time, x.amount, x.operationAmount, x.mcc, signOf(x, cache.jars || [], cache.cards || []), ...(TRANSFER.has(x.mcc) ? [nameOf(x)] : [])])
   m.x = [...all.values()]
   for (const x of list) if (!TRANSFER.has(x.mcc)) names[x.id] = [x.time, shopOf(x)]
-  for (const id of Object.keys(names)) if (now - names[id][0] * 1000 > 40 * DAY) delete names[id]
+  for (const id of Object.keys(names)) if (now - names[id][0] * 1000 > 75 * DAY) delete names[id]
   fm.writeString(namesPath, JSON.stringify(names))
   if (!m.hole) m.upto = over ? end : now
   m.v = SHAPE
@@ -324,7 +324,8 @@ function allMoney(cache, counted, months) {
   }
   return all
 }
-function numbers(cache, choice, now) {
+// at: a day of the week to show, or nothing for this week.
+function numbers(cache, choice, now, at) {
   const cards = chosen(cache, choice), rate = cur => (cur === UAH ? 1 : (cache.rates || {})[cur])
   // raw: what can be spent, with the credit that is left. own: the same without the credit limit, so below 0 it is credit in use.
   const sumOf = f => (cards.length && cards.every(c => rate(c.cur) || !c.raw) ? cards.reduce((n, c) => n + f(c) * (rate(c.cur) || 0), 0) / 100 : null)
@@ -385,12 +386,20 @@ function numbers(cache, choice, now) {
     }
     return Object.values(by).sort((a, b) => b.uah - a.uah || b.t - a.t)
   }
+  const known = from => (from >= dayStart(month) ? ready : readyOld), first = [at && monday(at), week].find(k => k && k <= week && (k === week || k >= before))
   const days = Array.from({ length: 7 }, (_, i) => {
-    const key = addDays(week, i), from = dayStart(key)
-    return { key, name: WEEKDAYS[i], list: listOf(from, dayStart(addDays(key, 1))), today: key === today, uah: from > now || !(from >= dayStart(month) ? ready : readyOld) ? null : Math.max(0, sum(from, dayStart(addDays(key, 1)))) }
+    const key = addDays(first, i), from = dayStart(key)
+    return { key, name: WEEKDAYS[i], list: listOf(from, dayStart(addDays(key, 1))), today: key === today, uah: from > now || !known(from) ? null : Math.max(0, sum(from, dayStart(addDays(key, 1)))) }
   })
-  const range = key => (key === "week" ? [dayStart(week), dayStart(addDays(week, 7))] : [dayStart(key), dayStart(addDays(key, 1))])
-  const whole = { key: "week", name: "This week", list: listOf(...range("week")), uah: periods[1].now }
+  // A week's key is "week" for this one, and w with its Monday for one before.
+  const keyOf = k => (k === week ? "week" : "w" + k), start = key => (key === "week" ? week : /^w/.test(key) ? key.slice(1) : key)
+  const range = key => [dayStart(start(key)), dayStart(addDays(start(key), /^w/.test(key) ? 7 : 1))]
+  const last = addDays(first, 6), older = addDays(first, -7), day = k => Number(k.slice(8)), mon = k => " " + monthName(k).slice(0, 3)
+  const whole = {
+    key: keyOf(first), week: true, list: listOf(...range(keyOf(first))), uah: known(dayStart(first)) ? sum(...range(keyOf(first))) : null,
+    name: first === week ? "This week" : first === addDays(week, -7) ? "Last week" : day(first) + (first.slice(0, 7) === last.slice(0, 7) ? "" : mon(first)) + " – " + day(last) + mon(last),
+    older: older >= before && known(dayStart(older)) ? keyOf(older) : null, newer: first === week ? null : keyOf(addDays(first, 7)), back: today,
+  }
   const jobs = nextReads(cache, cards, now)
   return { every, cats, whole, inside: (key, x) => x.t >= range(key)[0] && x.t < range(key)[1], find: (key, cat, name) => listOf(...range(key), every.filter(x => (x.name || x.group) === name && x.group === cat))[0], total, credit, periods: periods.slice(0, 2), days, ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: jobs.filter(j => j[0] === 0 || j[0] === 2).length, checks: jobs.filter(j => j[0] % 1).length, moves: jobs.filter(j => j[0] > 2.3 && j[0] < 3).length }
 }
@@ -600,9 +609,10 @@ function weekView(root, d, { full, low, narrow }) {
 }
 
 // ---------- the tall size: a mosaic of categories ----------
-const T = { bg: "#0A0A0D", box: "#1A1A21", on: "#34343F", bar: "#4A4A57", ink: "#FFFFFF", dim: "#9A9AA8", lime: "#C6F24E", red: "#FF7070", dark: "#0A0A0D" }
+const T = { bg: "#0E1604", box: "#1C2A0A", on: "#3A5214", bar: "#6C8C2B", ink: "#FFFFFF", dim: "#B4BFA0", lime: "#C6F24E", red: "#FF8078", dark: "#0A0A0D" }
+const GLOW = [["#86B010", 0], ["#4F730A", 0.2], ["#213207", 0.54], ["#0E1604", 1]]
 // Big numbers are drawn as pictures: this font has much empty room above and below. Widths and heights are parts of its size.
-const DIGITS = "AvenirNextCondensed-Heavy", CAP = 0.708, wide = c => ({ "−": 0.666, "₴": 0.637 })[c] || 0.56
+const DIGITS = "AvenirNextCondensed-Heavy", CAP = 0.708, wide = c => ({ "−": 0.666, "₴": 0.637, ".": 0.3, K: 0.624, M: 0.807 })[c] || 0.56
 const parts = s => s.split(/\s/), digitsWidth = s => parts(s).reduce((n, p) => n + [...p].reduce((k, c) => k + wide(c), 0), 0) + (parts(s).length - 1) * 0.15
 function digits(parent, s, size, hex) {
   const w = Math.ceil(digitsWidth(s) * size) + 2, h = Math.ceil(CAP * size) + 3, dc = canvas(w, h)
@@ -618,6 +628,10 @@ function digits(parent, s, size, hex) {
   parent.addImage(dc.getImage()).imageSize = new Size(w, h)
 }
 const signed = n => (n === null ? "–" : (Math.round(n) < 0 ? "−" : "") + money(n))
+const brief = n => { // 1.44K
+  const whole = Math.abs(Math.round(n)), step = 10 ** Math.max(0, String(whole).length - 3), a = Math.round(whole / step) * step
+  return a < 1000 ? signed(n) : (n < 0 ? "−" : "") + (a < 1e6 ? a / 1000 + "K" : a / 1e6 + "M")
+}
 const fitted = (s, w) => w / s.length / 0.6 // the text size with which a word fills this width
 const cut = (s, n) => (s.length > n ? s.slice(0, n - 1).trim() + "…" : s)
 function symbol(parent, name, size, hex) {
@@ -640,62 +654,82 @@ function box(parent, w, h, hex, r, ...pad) {
   return s
 }
 const id = (...a) => a.map(x => encodeURIComponent(x)).join(":")
-// The bigger the sum, the bigger the tile, but the smallest can still be read and tapped. Tiles are a little wider than high.
-// For tiles too narrow for their sums it tries bigger ones, and says false when nothing fits.
-function mosaic(parent, tiles, w, h, fits, draw, force) {
-  const G = 5, WIDE = 1.35, all = tiles.reduce((n, t) => n + t.v, 0) || 1
-  const fill = (s, list, w, h, draw) => {
-    const flat = w <= h * WIDE, side = flat ? w : h, area = list.reduce((n, t) => n + t.a, 0), scale = w * h / area
-    const worst = r => { const s = r.reduce((n, t) => n + t.a * scale, 0); return Math.max(...r.map(t => { const deep = s / side, long = t.a * scale / deep, k = (flat ? long / deep : deep / long) / WIDE; return Math.max(k, 1 / k) })) }
-    let n = 1
-    while (n < list.length && worst(list.slice(0, n + 1)) <= worst(list.slice(0, n))) n++
-    const now = list.slice(0, n), rest = list.slice(n), some = now.reduce((k, t) => k + t.a, 0), deep = rest.length ? Math.round((flat ? h : w) * some / area) : flat ? h : w
-    const strip = s.addStack()
-    if (flat) s.layoutVertically(); else s.layoutHorizontally()
-    if (flat) strip.layoutHorizontally(); else strip.layoutVertically()
-    let at = 0, sofar = 0
-    now.forEach((t, i) => {
-      sofar += t.a
-      const end = i === n - 1 ? side : Math.round(side * sofar / some), long = end - at - G
-      if (i) strip.addSpacer(G)
-      draw(strip, t, flat ? long : deep - G, flat ? deep - G : long)
-      at = end
-    })
-    if (!rest.length) return
-    s.addSpacer(G)
-    fill(s.addStack(), rest, flat ? w : w - deep, flat ? h - deep : h, draw)
+// ---------- the mosaic ----------
+// Every tile has its name and its sum. nameW: how wide a name is. need: the least width of a tile of this height.
+const TWO = 44, nameW = (s, size) => s.length * size * (/[^\x00-\x7F]/.test(s) ? 0.64 : 0.57)
+const need = (t, h) => 18 + (h >= TWO ? Math.max(nameW(t.name, 10), digitsWidth(brief(t.uah)) * 16) : nameW(t.name, 10) + 8 + digitsWidth(brief(t.uah)) * 15)
+// Shares a length between parts by their weight, but gives each at least what it needs. Null if there is no room.
+function divide(length, weights, least) {
+  const out = weights.map(() => 0), free = new Set(weights.keys())
+  if (least.reduce((a, b) => a + b, 0) > length) return null
+  for (;;) {
+    const room = length - [...weights.keys()].reduce((n, i) => n + (free.has(i) ? 0 : out[i]), 0), all = [...free].reduce((n, i) => n + weights[i], 0)
+    const tight = [...free].filter(i => room * weights[i] / all < least[i])
+    if (!tight.length || tight.length === free.size) { for (const i of free) out[i] = tight.length ? least[i] + (room - [...free].reduce((n, k) => n + least[k], 0)) / free.size : room * weights[i] / all; break }
+    for (const i of tight) { out[i] = least[i]; free.delete(i) }
   }
-  const shares = least => { const v = tiles.map(t => Math.max(t.v / all, least)), sum = v.reduce((a, b) => a + b, 0); return tiles.map((t, i) => ({ ...t, a: v[i] / sum })) }
-  const dry = { addStack: () => dry, addSpacer() {}, layoutVertically() {}, layoutHorizontally() {} }
-  const least = [0.055, 0.07, 0.085, 0.1, 0.12].find(x => { let ok = true; fill(dry, shares(x), w + G, h + G, (_, t, w, h) => { if (!fits(t, w, h)) ok = false }); return ok })
-  if (!least && !force) return false
+  let sum = 0, at = 0
+  return out.map(x => { sum += x; const size = Math.round(sum) - at; at += size; return size })
+}
+// The biggest one or two may stand on the left, the others lie in rows. Of all such pictures the best one is taken:
+// sizes close to the sums, no tile too long, and room for the icons. Null if the names do not fit.
+function arrange(tiles, w, h) {
+  const G = 5, total = tiles.reduce((n, t) => n + t.v, 0), sum = l => l.reduce((n, t) => n + t.v, 0)
+  const ways = n => (n === 0 ? [[]] : [1, 2, 3].filter(k => k <= n).flatMap(k => ways(n - k).map(r => [k, ...r])))
+  let best = null
+  const stack = (list, w) => { // rows of tiles, one above the other
+    const heights = divide(h - G * (list.length - 1), list.map(sum), list.map(() => 30))
+    if (!heights) return null
+    const rows = list.map((r, i) => { const s = divide(w - G * (r.length - 1), r.map(t => t.v), r.map(t => need(t, heights[i]))); return s && r.map((t, k) => ({ t, w: s[k], h: heights[i] })) })
+    return rows.every(Boolean) ? rows : null
+  }
+  for (let left = 0; left <= Math.min(2, tiles.length - 1); left++) for (const way of ways(tiles.length - left)) {
+    const side = tiles.slice(0, left), rest = tiles.slice(left), rows = []
+    let at = 0
+    for (const k of way) rows.push(rest.slice(at, at += k))
+    const lw = left ? Math.round(Math.max(...side.map(t => need(t, 60)), (w - G) * sum(side) / total)) : 0
+    const a = left ? stack(side.map(t => [t]), lw) : [], b = stack(rows, left ? w - G - lw : w)
+    if (!a || !b) continue
+    const all = [...a, ...b].flat(), area = all.reduce((n, x) => n + x.w * x.h, 0)
+    const cost = all.reduce((n, x) => n + Math.log(x.w * x.h / area / (x.t.v / total)) ** 2 + 0.35 * Math.log(x.w / x.h / 1.5) ** 2 + (nameW(x.t.name, 10) + 38 > x.w && x.t.icon ? 0.12 : 0), 0)
+    if (!best || cost < best.cost) best = { cost, a, b, lw }
+  }
+  return best
+}
+function mosaic(parent, { a, b, lw }, w, h) {
   const s = parent.addStack()
   s.size = new Size(w, h)
-  fill(s, shares(least || 0.055), w + G, h + G, draw)
-  return true
+  s.spacing = 5
+  for (const [rows, rw] of a.length ? [[a, lw], [b, w - 5 - lw]] : [[b, w]]) {
+    const c = s.addStack()
+    c.layoutVertically()
+    c.size = new Size(rw, h)
+    c.spacing = 5
+    for (const r of rows) {
+      const line = row(c)
+      line.spacing = 5
+      for (const x of r) tile(line, x.t, x.w, x.h)
+    }
+  }
 }
-// Room for the sum in a size that can be read, with the icon beside it in a low tile.
-const tileFits = (t, w, h) => h >= 30 && w >= 44 && w - (h < 76 ? 18 : 22) - (h < 56 ? 25 : 0) >= digitsWidth(signed(t.uah)) * 14
-function tile(parent, t, w, h, tap) {
-  const thin = h < 56, slim = h < 76, px = slim ? 9 : 11, s = box(parent, w, h, t.hex, Math.min(17, h / 3), slim ? 7 : 10, px, slim ? 7 : 11, px), room = w - 2 * px, hex = t.white ? T.ink : T.dark, sum = signed(t.uah)
-  onTap(s, `${t.name} ${sum}`, tap)
-  const size = Math.max(14, Math.min(54, room / digitsWidth(sum), thin ? 20 : (h - (slim ? 14 : 21) - 21) / CAP, h * 0.42))
-  if (thin) {
+function tile(parent, t, w, h) {
+  const two = h >= TWO, big = h >= 76, px = big ? 11 : 9, s = box(parent, w, h, t.hex, Math.min(17, h / 3), two ? (big ? 10 : 7) : 0, px, two ? (big ? 11 : 7) : 0, px), room = w - 2 * px, hex = t.white ? T.ink : T.dark, sum = brief(t.uah), sw = digitsWidth(sum)
+  onTap(s, `${t.name} ${signed(t.uah)}`, t.tap)
+  const size = two ? Math.min(54, room / sw, (h - (big ? 42 : 31)) / CAP, h * 0.42) : 17, left = two ? room : room - sw * size - 8
+  // The icon is there when the name leaves room for it.
+  const z = Math.min(two ? (h < 60 ? 12 : 14) : 13, left / nameW(t.name, 1)), y = Math.min(z, (left - 24) / nameW(t.name, 1)), icon = t.icon && y >= 9.5
+  const name = p => {
+    if (icon) { symbol(p, t.icon, y + 2, hex); p.addSpacer(5) }
+    text(p, t.name, Math.max(9, icon ? y : z), hex, "semibold")
+    p.addSpacer()
+  }
+  if (!two) {
     s.centerAlignContent()
-    if (t.icon) symbol(s, t.icon, 14, hex)
-    if (t.icon) s.addSpacer(5)
-    const n = Math.min(size, (room - 21) / digitsWidth(sum)), left = room - (t.icon ? 29 : 6) - digitsWidth(sum) * n, name = t.short && fitted(t.name, left) < 9 ? t.short : t.name, z = Math.min(12, fitted(name, left))
-    if (z >= 9) text(s, name, z, hex, "semibold")
-    s.addSpacer()
-    return digits(s, sum, n, hex)
+    name(s)
+    return digits(s, sum, size, hex)
   }
   s.layoutVertically()
-  // Without room for both, the icon goes first. In the narrowest tiles only the icon stays.
-  const both = Math.min(14, fitted(t.name, room - 23)), alone = Math.min(11, fitted(t.name, room)), top = row(s)
-  if (t.icon && (both >= 9.5 || alone < 9)) symbol(top, t.icon, both >= 9.5 ? both + 3 : 16, hex)
-  if (t.icon && both >= 9.5) top.addSpacer(5)
-  if (both >= 9.5 || alone >= 9 || !t.icon) text(top, t.name, both >= 9.5 ? both : Math.max(9, alone), hex, "semibold")
-  top.addSpacer()
+  name(row(s))
   s.addSpacer()
   const low = row(s)
   digits(low, sum, size, hex)
@@ -705,7 +739,7 @@ function dayPillar(x, most, on, w, h) {
   const dc = canvas(w, h), v = Math.round(x.uah || 0), bh = v ? Math.max(3, v / most * (h - 45)) : 0
   fillRect(dc, 0, 0, w, h, 12, on ? T.on : T.box)
   fillRect(dc, 5, h - 25 - bh, w - 10, bh, 6, on ? T.ink : T.bar)
-  if (v) write(dc, v < 100000 ? money(v) : short(v), 0, h - 25 - bh - 16, w, w < 42 || v > 99999 ? 10 : 11.5, T.ink, "semibold")
+  if (v) write(dc, v < 100000 ? money(v) : brief(v), 0, h - 25 - bh - 16, w, w < 42 || v > 99999 ? 10 : 11.5, T.ink, "semibold")
   write(dc, x.name[0], 0, h - 21, w, 13, x.today ? T.lime : T.ink, "semibold")
   return dc.getImage()
 }
@@ -720,7 +754,12 @@ function toggle(parent, words, on, w, h, tap) {
   s.addImage(dc.getImage()).imageSize = new Size(42, 25)
 }
 function tallView(root, d, { full, low, narrow, inner }) {
-  root.backgroundColor = col(T.bg)
+  const g = new LinearGradient()
+  g.colors = GLOW.map(x => col(x[0]))
+  g.locations = GLOW.map(x => x[1])
+  g.startPoint = new Point(0, 0)
+  g.endPoint = new Point(0.75, 1)
+  root.backgroundGradient = g
   const v = root.addStack(), n = d.n, st = d.day, credit = Math.round(n.credit || 0)
   v.layoutVertically()
   v.setPadding(14, 16, 14, 16)
@@ -729,7 +768,7 @@ function tallView(root, d, { full, low, narrow, inner }) {
   top.layoutVertically()
   if (!d.refused) onTap(top, "Refresh", "refresh")
   const names = row(top)
-  text(names, "Balance", 13, T.dim, "semibold")
+  text(names, "Balance", 13, "#F0F8DC", "semibold")
   names.addSpacer()
   if (d.note) text(names, d.note[0], 12, d.note[1], "semibold")
   top.addSpacer()
@@ -754,31 +793,48 @@ function tallView(root, d, { full, low, narrow, inner }) {
   }
   v.addSpacer(10)
 
-  const today = n.days.find(x => x.today), day = st.key === "week" && n.whole.uah !== null ? n.whole : n.days.find(x => x.key === st.key && x.uah !== null) || today, label = day.today ? "Today" : day.name
+  // A day of the week that is shown, or all of it. A week before opens whole.
+  const w = n.whole, today = n.days.find(x => x.today), day = st.key === w.key && w.uah !== null ? w : n.days.find(x => x.key === st.key && x.uah !== null) || today || w, whole = day === w
   const bought = n.ready && st.buy && day.key === st.key ? n.find(day.key, st.cat, st.buy) : null
   if (bought) return choose(v, d, bought, day, { full, high: inner - 76, low })
 
-  const title = box(v, full, 28), whole = day.key === "week"
-  title.centerAlignContent()
-  text(title, label, 16, T.ink, "semibold")
-  title.addSpacer(8)
-  if (n.ready) digits(title, signed(day.uah), 22, T.ink)
-  title.addSpacer()
-  const pill = title.addStack()
+  // The week, with one before and one after. A tap on it shows its categories, and one more leads back to today.
+  const nav = box(v, full, 32, T.box, 16), arrow = (sign, title, key) => {
+    const s = box(nav, 52, 32)
+    s.centerAlignContent()
+    s.addSpacer()
+    text(s, sign, 21, key ? T.lime : T.on, "semibold")
+    s.addSpacer()
+    if (key) onTap(s, title, id("day", key, 0))
+  }
+  nav.centerAlignContent()
+  arrow("‹", "The week before", n.ready && w.older)
+  nav.addSpacer()
+  const pill = nav.addStack()
   pill.centerAlignContent()
-  pill.cornerRadius = 14
-  pill.backgroundColor = col(whole ? T.ink : T.box)
-  pill.setPadding(7, 11, 7, 11)
-  if (n.ready && n.whole.uah !== null) onTap(pill, "Week", id("day", whole ? today.key : "week", 0))
-  text(pill, "Week", 12, whole ? T.dark : T.ink, "semibold")
-  pill.addSpacer(6)
-  digits(pill, signed(n.periods[1].now), 16, whole ? T.dark : T.ink)
+  pill.cornerRadius = 13
+  pill.backgroundColor = col(whole && n.ready ? T.ink : T.box)
+  pill.setPadding(6, 14, 6, 14)
+  if (n.ready && w.uah !== null) onTap(pill, w.name, id("day", whole ? w.back : w.key, 0))
+  text(pill, w.name, 13, whole && n.ready ? T.dark : T.ink, "semibold")
+  pill.addSpacer(8)
+  digits(pill, signed(w.uah), 18, whole && n.ready ? T.dark : T.ink)
+  nav.addSpacer()
+  arrow("›", "The week after", n.ready && w.newer)
   v.addSpacer(7)
 
   // The week gets more room than the mosaic. An open category takes some of it for its list.
   const sums = {}
   for (const g of day.list) sums[g.group] = (sums[g.group] || 0) + g.uah
-  const open = n.ready && !!sums[st.cat] && day.key === st.key, both = inner - 76 - 28 - 7 - 8, strip = Math.round(both * (open ? 0.33 : 0.55)), high = both - strip
+  const open = n.ready && !!sums[st.cat] && day.key === st.key, both = inner - 76 - 32 - 7 - 8, strip = Math.round(both * (open ? 0.33 : 0.55)), high = both - strip
+  const bars = row(v), bw = Math.floor((full - 6 * 5) / 7), peak = Math.max(1, ...n.days.map(x => x.uah || 0))
+  bars.spacing = (full - 7 * bw) / 6
+  for (const x of n.days) {
+    const b = box(bars, bw, strip)
+    b.addImage(dayPillar(x, peak, n.ready && (x === day || (whole && x.uah !== null)), bw, strip)).imageSize = new Size(bw, strip)
+    if (n.ready && x.uah !== null) onTap(b, `${x.name} ${money(x.uah)}`, id("day", x.key, 0))
+  }
+  v.addSpacer(8)
   const say = words => {
     const s = box(v, full, high, T.box, 17, 14, 16, 14, 16)
     s.layoutVertically()
@@ -792,21 +848,14 @@ function tallView(root, d, { full, low, narrow, inner }) {
     const list = Object.entries(sums).sort((a, b) => b[1] - a[1]), size = x => Math.pow(x, 0.62)
     // As many categories as fit. The others are one tap away.
     for (let most = Math.min(low ? 8 : 10, list.length); ; most--) {
-      const long = list.length > most, per = long ? most - 1 : most, page = long && st.key === day.key && (st.page || 0) * per < list.length ? st.page || 0 : 0, rest = list.slice((page + 1) * per), last = most <= 4
+      const long = list.length > most, per = long ? most - 1 : most, page = long && st.key === day.key && (st.page || 0) * per < list.length ? st.page || 0 : 0, rest = list.slice((page + 1) * per)
       const tiles = list.slice(page * per, page * per + per).map(([name, uah]) => ({ name, uah, v: size(uah), hex: COLOR[name] || COLOR.Other, icon: SYMBOL[name] || "ellipsis", tap: id("day", day.key, 0, name) }))
       const others = (page ? list.slice(0, per) : rest).reduce((k, x) => k + x[1], 0)
-      if (long) tiles.push({ name: rest.length ? rest.length + " more" : "Back", short: rest.length ? "+" + rest.length : "‹", uah: rest.length ? rest.reduce((k, x) => k + x[1], 0) : others, v: 0, hex: T.on, white: true, tap: id("day", day.key, rest.length ? page + 1 : 0) })
-      if (mosaic(v, tiles, full, high, tileFits, (s, t, w, h) => tile(s, t, w, h, t.tap), last)) break
+      if (long) tiles.push({ name: rest.length ? rest.length + " more" : "Back", uah: rest.length ? rest.reduce((k, x) => k + x[1], 0) : others, v: 0, hex: T.on, white: true, tap: id("day", day.key, rest.length ? page + 1 : 0) })
+      const all = tiles.reduce((k, t) => k + t.v, 0) || 1, best = arrange(tiles.map(t => ({ ...t, v: Math.max(t.v, all * 0.05) })), full, high)
+      if (best) { mosaic(v, best, full, high); break }
+      if (most < 3) { say(tiles.map(t => `${t.name} ${brief(t.uah)}`).join(", ")); break }
     }
-  }
-  v.addSpacer(8)
-
-  const bars = row(v), bw = Math.floor((full - 6 * 5) / 7), peak = Math.max(1, ...n.days.map(x => x.uah || 0))
-  bars.spacing = (full - 7 * bw) / 6
-  for (const x of n.days) {
-    const b = box(bars, bw, strip)
-    b.addImage(dayPillar(x, peak, x === day || (whole && x.uah !== null), bw, strip)).imageSize = new Size(bw, strip)
-    if (n.ready && x.uah !== null) onTap(b, `${x.name} ${money(x.uah)}`, id("day", x.key, 0))
   }
   v.addSpacer()
 }
@@ -852,7 +901,7 @@ function inside(v, d, day, cat, sum, { full, high, low, narrow }) {
     const r = rowOf(id("buy", day.key, cat, g.name))
     text(r, cut(g.name, narrow ? 17 : 22), 15, T.dark, "semibold")
     r.addSpacer(7)
-    text(r, g.n > 1 ? "×" + g.n : day.key === "week" ? dayName(g.t) : clock(g.t), 12, "#3A3A40")
+    text(r, g.n > 1 ? "×" + g.n : day.week ? dayName(g.t) : clock(g.t), 12, "#3A3A40")
     r.addSpacer()
     digits(r, signed(g.uah), 20, T.dark)
   }
@@ -885,13 +934,13 @@ function choose(v, d, g, day, { full, high, low }) {
     const line = row(v)
     line.spacing = 5
     for (const c of cells.slice(i * 3, i * 3 + 3)) {
-      const s = box(line, w, h, c ? COLOR[c] : T.bg, 12, tallCell ? 8 : 0, 9, tallCell ? 7 : 0, 9), hex = c ? T.dark : T.lime
+      const s = box(line, w, h, c ? COLOR[c] : T.box, 12, tallCell ? 8 : 0, 9, tallCell ? 7 : 0, 9), hex = c ? T.dark : T.lime
       if (tallCell) s.layoutVertically(); else s.centerAlignContent()
       if (c) onTap(s, c, id("set", ...me, always ? 1 : 0, c))
       else s.url = `scriptable:///run/${encodeURIComponent(Script.name())}?new=1`
       if (!c || (c === g.group && !g.off)) {
         s.borderWidth = c ? 3 : 1.5
-        s.borderColor = col(c ? T.ink : "#5A5A66")
+        s.borderColor = col(c ? T.ink : T.bar)
       }
       symbol(s, c ? SYMBOL[c] : "plus", 16, hex)
       s.addSpacer(tallCell ? null : 6)
@@ -954,7 +1003,7 @@ function buildWidget(family, d, now) {
 }
 
 // ---------- one run ----------
-async function loadData() {
+async function loadData(family) {
   const token = readToken(), cache = readCache(), action = (config.runsInWidget && args.widgetAction && args.widgetAction.id) || ""
   const before = cache.seen, [what, key, ...more] = action.split(":").map(x => decodeURIComponent(x)), chose = ["day", "buy", "all", "set", "off"].includes(what), tapped = !!action && !chose
   if (chose) {
@@ -973,13 +1022,14 @@ async function loadData() {
     // No iCloud right now must not stop the widget.
     if (isShared()) try { writeShared(cache, Date.now()) } catch (e) { console.warn(`share: ${e.message}`) }
   }
-  const now = Date.now(), old = now - (cache.seen || 0), n = numbers(cache, readChoice(), now)
+  const now = Date.now(), old = now - (cache.seen || 0), shown = since >= 0 && since < 10 * MIN ? day : { key: null, page: 0 } // after 10 minutes today is shown again
+  const n = numbers(cache, readChoice(), now, family === "extraLargePortrait" && shown.key && shown.key !== "week" ? shown.key.replace(/^w/, "") : null)
   // A tap runs the script twice, for the tap and for the new picture. Both show the sign.
   if (tapped) { cache.tappedWeek = now; writeCache(cache) }
   const justTapped = config.runsInWidget && now - (cache.tappedWeek || 0) < 20000
   return {
     refused: !!cache.refused, n,
-    day: since >= 0 && since < 10 * MIN ? day : { key: null, page: 0 }, // after 10 minutes today is shown again
+    day: shown,
     note: cache.refused ? ["New token needed", C.more]
       : !cache.seen ? ["No answer yet", C.dim]
       : old > 2 * HOUR ? [(old > DAY ? dayKey(cache.seen).slice(8) + " " + monthName(dayKey(cache.seen)).slice(0, 3) + " " : "") + clock(cache.seen), C.dim]
@@ -1154,7 +1204,7 @@ async function update() {
 // Opened by a tap on the widget: no menu, only the fresh widget.
 const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large", "extraLargePortrait"].find(x => x === (args.queryParameters || {}).show)
 async function present(family) {
-  const w = buildWidget(family, await loadData(), Date.now())
+  const w = buildWidget(family, await loadData(family), Date.now())
   await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : family === "extraLargePortrait" && w.presentExtraLargePortrait ? w.presentExtraLargePortrait() : w.presentLarge())
 }
 // A file for Claude on the user's Mac, through their own iCloud Drive. Off until it is turned on here, then renewed after each sync.
@@ -1181,7 +1231,7 @@ function sharedList(cache, now, n) {
   const mine = Object.fromEntries(n.every.map(x => [x.id, x]))
   const month = firstDay(dayKey(now)), months = yearOf(month), from = dayStart(months[months.length - 5]), names = readNames()
   const type = Object.fromEntries((cache.cards || []).map(c => [c.id, c.type])), code = c => (c === UAH ? {} : { currency: c })
-  return allMoney(cache, chosen(cache, readChoice()), months).filter(x => x.t >= from && (TRANSFER.has(x.mcc) || x.t >= Math.min(dayStart(month), namesFrom(now)))).sort((a, b) => a.t - b.t).map(x => ({
+  return allMoney(cache, chosen(cache, readChoice()), months).filter(x => x.t >= from && (TRANSFER.has(x.mcc) || x.t >= Math.min(dayStart(month), dayStart(monday(dayKey(now)))))).sort((a, b) => a.t - b.t).map(x => ({
     time: dayKey(x.t) + " " + clock(x.t), amount: x.amount / 100, ...code(x.cur), name: x.name || (names[x.id] || [])[1] || null, group: (mine[x.id] || {}).group || groupOf[x.mcc] || "Other",
     kind: x.own ? "own" : x.sign === CANCELLED ? "cancelled" : isIncome(x.amount, x.mcc, x.sign) ? "income" : "spending", from: type[x.card] || "jar", counted: !x.side && !(mine[x.id] || {}).off,
   }))
@@ -1375,7 +1425,7 @@ async function menu() {
 // ---------- run ----------
 if (config.runsInWidget) {
   if (isSetUp()) {
-    Script.setWidget(buildWidget(config.widgetFamily || "large", await loadData(), Date.now()))
+    Script.setWidget(buildWidget(config.widgetFamily || "large", await loadData(config.widgetFamily), Date.now()))
     fm.writeString(ranPath, String(Date.now()))
   } else {
     // Forgotten in Mono: then the shops' names go too.
