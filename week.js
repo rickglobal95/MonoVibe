@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.3"
+const VERSION = "2026-12-22.4"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -249,6 +249,7 @@ const SYMBOL = { Other: "ellipsis", ...Object.fromEntries(GROUPS.map(([name, sym
 // Money back from a shop makes the spending smaller. Other money that comes in is income.
 const isIncome = (amount, mcc, sign) => amount > 0 && sign !== CANCELLED && ["Other", "Transfers", "Cash"].includes(groupOf[mcc] || "Other")
 // Everything that was read, and whether it only moved between own cards and jars. side: from a card that does not count, or a jar.
+const SKIPPED = /«на зп»/i // a jar that stays out of the reports, and so does what is paid with the money taken from it
 function allMoney(cache, counted, months) {
   const all = [], rules = readRules(), withFop = counted.some(c => c.type === "fop")
   for (const [side, list] of [[false, counted], [true, sidesOf(cache, counted)]]) for (const c of list) for (const k of months) {
@@ -278,6 +279,13 @@ function allMoney(cache, counted, months) {
     if (seen[x.name].every(Boolean)) x.own = true
   }
   for (const x of all) if (x.name && x.name in rules) { x.own = rules[x.name]; x.ruled = x.known = true }
+  for (const x of all) if (x.name && SKIPPED.test(x.name)) {
+    x.own = x.known = true
+    if (x.side || x.amount <= 0) continue
+    // Paid from the same card within ten minutes, and nearly the same amount.
+    const off = y => Math.abs(y.amount + x.amount), paid = all.filter(y => !y.side && !y.own && y.card === x.card && y.amount < 0 && y.t >= x.t - MIN && y.t - x.t <= 10 * MIN && off(y) <= x.amount * 0.02).sort((a, b) => off(a) - off(b))[0]
+    if (paid) paid.own = paid.known = true
+  }
   return all
 }
 function numbers(cache, choice, now) {
