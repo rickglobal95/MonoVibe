@@ -2,7 +2,7 @@
 // It uses the token, cards and transfers that Mono or Mono Week keeps on this iPhone. The payer is chosen on the iPhone.
 // The token goes only to monobank. It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.1"
+const VERSION = "2026-12-22.2"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -503,6 +503,10 @@ async function say(title, message, ...actions) {
   if (actions.length) a.addCancelAction("Cancel")
   return await a.present()
 }
+const shortName = s => {
+  const x = s.replace(/товариство з обмеженою відповідальністю/i, "ТОВ").replace(/фізична особа[ -]*підприємець/i, "ФОП")
+  return x.length > 30 ? x.slice(0, 29).trim() + "…" : x
+}
 async function choosePayer(list) {
   const by = {}
   for (const x of list) {
@@ -511,18 +515,15 @@ async function choosePayer(list) {
     g.t = Math.max(g.t, x.t)
     g.months.add(firstDay(dayKey(x.t)))
   }
-  const table = new UITable()
-  table.showSeparators = true
-  let payer = null
-  for (const g of Object.values(by).sort((a, b) => b.months.size - a.months.size || b.t - a.t)) {
-    const r = new UITableRow(), key = dayKey(g.t)
-    r.height = 58
-    r.addText(g.name, `${g.n} payment${g.n > 1 ? "s" : ""}, last ${Number(key.slice(8))} ${monthName(key)}`)
-    r.onSelect = () => { payer = g.name }
-    table.addRow(r)
+  // Only dialogs with buttons: a list that closes while the next dialog opens can leave the script waiting forever.
+  const all = Object.values(by).sort((a, b) => b.months.size - a.months.size || b.t - a.t), SOME = 6
+  for (let at = 0; ; at = at + SOME < all.length ? at + SOME : 0) {
+    const page = all.slice(at, at + SOME), extra = [...(all.length > SOME ? ["Others"] : []), "Update"]
+    const i = await say("Who pays you?", "Those who paid in the most months come first. The choice stays on this iPhone.", ...page.map(g => `${shortName(g.name)} (${g.n})`), ...extra)
+    if (i === -1) return null
+    if (i < page.length) return page[i].name
+    if (extra[i - page.length] === "Update") { await update(); return null }
   }
-  await table.present()
-  return payer
 }
 async function setup() {
   if (!isReady()) return await say("Set up Mono first", "Tax tracker uses Mono's token and cards. Set up Mono or Mono Week, then run Tax tracker again.")
@@ -530,7 +531,6 @@ async function setup() {
   if (!cache.broken) await sync(cache, readToken())
   const list = came(cache)
   if (!list.length) return await say("Nothing to choose from yet", "Mono hasn't read your transfers. Try again in a few minutes.")
-  if (await say("Who pays you?", "Tap the payer in the list that opens. The choice stays on this iPhone.", "Open the list") !== 0) return
   const payer = await choosePayer(list)
   if (!payer) return
   const months = [...new Set(list.filter(x => same(x.name) === same(payer)).map(x => firstDay(dayKey(x.t))))].sort()
