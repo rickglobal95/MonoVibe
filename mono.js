@@ -2,7 +2,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.1"
+const VERSION = "2026-12-16.6"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -491,12 +491,12 @@ function cards(parent, n, full, low, chart) {
   }
 }
 function groupRows(parent, groups, full, count, h) {
-  const most = groups.length ? groups[0][1] : 1, round = Math.min(h - 2, 26), bar = full - Math.max(24, round) - 9 - 76 - 8 - 54
+  const most = groups.length ? groups[0][1] : 1, bar = full - 24 - 9 - 76 - 8 - 54
   for (const [name, sum] of groups.slice(0, count)) {
     const s = row(parent), dot = s.addStack(), words = s.addStack(), sym = SFSymbol.named(SYMBOL[name]) || SFSymbol.named("ellipsis")
     s.size = new Size(full, h)
-    dot.size = new Size(round, round)
-    dot.cornerRadius = round / 2
+    dot.size = new Size(h - 2, h - 2)
+    dot.cornerRadius = (h - 2) / 2
     dot.backgroundColor = col(C.track)
     dot.centerAlignContent()
     sym.applySemiboldWeight()
@@ -538,9 +538,6 @@ function buildWidget(family, d, now) {
   // Room between the paddings: iPhone SE and mini, the middle sizes, Plus and Max.
   const size = Device.screenSize(), sw = Math.min(size.width, size.height), narrow = sw <= 375, low = sw < 428
   const full = narrow ? 286 : sw >= 440 && sw < 600 ? 344 : sw >= 428 && sw < 600 ? 330 : 304
-  // The tall size, nearly the whole screen, is the large one with this much more height.
-  const tall = family === "extraLargePortrait" ? (narrow ? 174 : low ? 190 : sw >= 440 && sw < 600 ? 216 : 210) : 0
-  if (!["small", "medium"].includes(family)) family = "large"
   if (family === "small") {
     hero(w, d, low ? 24 : 27, true)
     w.addSpacer()
@@ -560,17 +557,17 @@ function buildWidget(family, d, now) {
     }
     return root
   }
-  hero(w, d, family === "medium" ? (low ? 26 : 30) : (low ? 34 : 40) + (tall ? 4 : 0))
+  hero(w, d, family === "medium" ? (low ? 26 : 30) : low ? 34 : 40)
   if (family === "medium") {
     w.addSpacer()
     cards(w, d.n, full, low)
     return root
   }
   w.addSpacer(low ? 4 : 8)
-  cards(w, d.n, full, low, (narrow ? 62 : low ? 82 : 100) + (tall ? 60 : 0))
+  cards(w, d.n, full, low, narrow ? 62 : low ? 82 : 100)
   w.addSpacer()
-  const base = narrow ? 3 : 4, count = tall ? Math.floor((base * 24 + tall - 66) / 30) : base
-  groupRows(w, d.n.groups, full, count, tall ? 30 : low ? 24 : 25)
+  const count = narrow ? 3 : 4
+  groupRows(w, d.n.groups, full, count, low ? 24 : 25)
   if (d.n.groups.length < count) w.addSpacer()
   return root
 }
@@ -762,10 +759,10 @@ async function update() {
 
 // ---------- inside the app ----------
 // Opened by a tap on the widget: no menu, only the fresh widget.
-const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large", "extraLargePortrait"].find(x => x === (args.queryParameters || {}).show)
+const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large"].find(x => x === (args.queryParameters || {}).show)
 async function present(family) {
   const w = buildWidget(family, await loadData(), Date.now())
-  await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : family === "extraLargePortrait" && w.presentExtraLargePortrait ? w.presentExtraLargePortrait() : w.presentLarge())
+  await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : w.presentLarge())
 }
 // Transfers of this month by name. A tap says whether a name is own money. It is remembered.
 async function transfersList() {

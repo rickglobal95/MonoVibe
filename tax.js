@@ -2,7 +2,7 @@
 // It uses the token, cards and transfers that Mono or Mono Week keeps on this iPhone. The payer is chosen on the iPhone.
 // The token goes only to monobank. It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.3"
+const VERSION = "2026-12-22.2"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -377,7 +377,7 @@ function head(parent, d, size) {
   text(p, money(d.paid), 15, C.came, "bold")
 }
 // A tap marks the month as paid, or takes the mark away. The amount goes with the tap, so running twice changes nothing.
-function monthRow(parent, m, { full, high, chip, taxed, words, big }) {
+function monthRow(parent, m, { full, high, chip, taxed, words }) {
   const s = row(parent), done = !m.left
   s.size = new Size(full, high)
   s.cornerRadius = 13
@@ -396,11 +396,11 @@ function monthRow(parent, m, { full, high, chip, taxed, words, big }) {
   s.addSpacer(11)
   const v = s.addStack()
   v.layoutVertically()
-  text(v, m.name, big ? 16 : 14, C.ink, "semibold")
-  v.addSpacer(big ? 5 : 3)
+  text(v, m.name, 14, C.ink, "semibold")
+  v.addSpacer(3)
   const boxes = row(v), box = (words_, w, hex, back, a) => {
     const b = boxes.addStack()
-    b.size = new Size(w, big ? 21 : 18)
+    b.size = new Size(w, 18)
     b.cornerRadius = 6
     b.centerAlignContent()
     if (words_) {
@@ -420,7 +420,7 @@ function monthRow(parent, m, { full, high, chip, taxed, words, big }) {
   boxes.addSpacer(8)
   box("tax " + money(m.tax), taxed, C.on, C.on, 0.12)
   s.addSpacer()
-  text(s, money(m.left || m.sum), big ? 19 : 17, done ? C.came : C.spent, "bold")
+  text(s, money(m.left || m.sum), 17, done ? C.came : C.spent, "bold")
 }
 function message(words) {
   const w = new ListWidget()
@@ -439,9 +439,6 @@ function buildWidget(family, d, now) {
   w.setPadding(14, 16, 14, 16)
   // Room between the paddings: iPhone SE and mini, the middle sizes, Plus and Max.
   const size = Device.screenSize(), sw = Math.min(size.width, size.height), narrow = sw <= 375, low = sw < 428, big = sw >= 440 && sw < 600
-  // The tall size, nearly the whole screen, is the large one with this much more height.
-  const tall = family === "extraLargePortrait" ? (narrow ? 174 : low ? 190 : sw >= 440 && sw < 600 ? 216 : 210) : 0
-  if (!["small", "medium"].includes(family)) family = "large"
   const sizes = { full: narrow ? 286 : big ? 344 : sw >= 428 && sw < 600 ? 330 : 304, high: narrow ? 42 : low ? 46 : big ? 53 : 50, chip: narrow ? 43 : low ? 47 : 50, taxed: narrow ? 58 : low ? 64 : 68, words: narrow ? 10.5 : 11.5 }
   if (family === "small") {
     const b = w
@@ -458,16 +455,12 @@ function buildWidget(family, d, now) {
   }
   head(w, d, family === "medium" || narrow ? 28 : low ? 32 : 36)
   w.addSpacer(family === "medium" ? null : narrow ? 5 : 6)
-  // Five months fit, more in the tall size. A paid one makes room first, the oldest of them.
-  const space = tall ? 5 * (sizes.high + 4) + tall - 4 : 0, fit = family === "medium" ? 1 : tall ? Math.floor(space / (sizes.high + 4)) : 5, list = [...d.months]
+  // Five months fit. A paid one makes room first, the oldest of them.
+  const fit = family === "medium" ? 1 : 5, list = [...d.months]
   if (family === "medium" && list.some(m => m.left)) list.splice(0, list.length, list.find(m => m.left)) // the oldest unpaid
   while (list.length > fit) list.splice(Math.max(0, list.findIndex(m => !m.left)), 1)
-  if (tall && list.length) {
-    sizes.high = Math.min(76, Math.floor(space / list.length) - 5)
-    if (big && sizes.high >= 60) Object.assign(sizes, { chip: 57, taxed: 78, words: 13, big: true })
-  }
   list.forEach((m, i) => {
-    if (i) w.addSpacer(narrow ? 3 : tall ? 5 : 4)
+    if (i) w.addSpacer(narrow ? 3 : 4)
     monthRow(w, m, sizes)
   })
   if (!list.length) text(w, d.reading ? "Reading your payments" : "No payments yet", 13, C.dim)
@@ -590,10 +583,10 @@ async function update() {
 
 // ---------- inside the app ----------
 // Opened by a tap on the widget: no menu, only the fresh widget.
-const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large", "extraLargePortrait"].find(x => x === (args.queryParameters || {}).show)
+const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large"].find(x => x === (args.queryParameters || {}).show)
 async function present(family) {
   const w = buildWidget(family, await loadData(), Date.now())
-  await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : family === "extraLargePortrait" && w.presentExtraLargePortrait ? w.presentExtraLargePortrait() : w.presentLarge())
+  await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : w.presentLarge())
 }
 async function menu() {
   for (;;) {
