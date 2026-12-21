@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.1"
+const VERSION = "2026-12-22.2"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -92,9 +92,9 @@ const OWN = 1, CANCELLED = 2, FROM_FOP = 3
 const SHAPE = 3 // what is kept of a purchase. Both months are read again once if they were kept by an older version.
 const nameOf = x => (x.description || "").replace(/^від:?\s+/i, "").replace(/\s+/g, " ").trim() || "Transfer"
 const shopOf = x => (x.description || "").replace(/^скасування\.?\s*/i, "").replace(/\s+/g, " ").trim()
-// Mono does not keep the shops' names, so a month with purchases of this week without a name is read again.
-const weekStart = now => dayStart(monday(dayKey(now)))
-const nameless = (m, names, now) => m.x.some(x => x[1] * 1000 >= weekStart(now) && !TRANSFER.has(x[4]) && !(x[0] in names))
+// Mono does not keep the shops' names, so a month with purchases of this week or this month without a name is read again.
+const namesFrom = now => Math.min(dayStart(monday(dayKey(now))), dayStart(firstDay(dayKey(now))))
+const nameless = (m, names, now) => m.x.some(x => x[1] * 1000 >= namesFrom(now) && !TRANSFER.has(x[4]) && !(x[0] in names))
 function signOf(x, jars, cards) {
   const d = x.description || ""
   if (/^скасування/i.test(d)) return CANCELLED
@@ -151,7 +151,7 @@ async function readPart(cache, token, card, first, now) {
   const t = cache.tx[card.id], m = t.m[first] || { x: [], upto: 0, hole: null }
   const start = dayStart(first), end = dayStart(nextMonth(first)), over = now >= end
   // Held amounts can still change for some days, so the newest days are read again each time.
-  const names = readNames(), again = nameless(m, names, now) ? Math.min(m.upto - 5 * DAY, weekStart(now)) : m.upto - 5 * DAY
+  const names = readNames(), again = nameless(m, names, now) ? Math.min(m.upto - 5 * DAY, namesFrom(now)) : m.upto - 5 * DAY
   const from = m.hole ? m.hole[0] : Math.floor(Math.max(start, m.upto && m.v === SHAPE ? again : 0) / 1000), to = m.hole ? m.hole[1] : Math.floor((over ? end : now) / 1000) - (over ? 1 : 0)
   const list = await ask(`/personal/statement/${encodeURIComponent(card.id)}/${from}/${to}`, token)
   if (!Array.isArray(list)) throw new Error("monobank sent no purchases")
@@ -750,18 +750,54 @@ async function present(family) {
   const w = buildWidget(family, await loadData(), Date.now())
   await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : w.presentLarge())
 }
+// A file for Claude on the user's Mac, through their own iCloud Drive. Written only after a tap here, never by the widget.
+// It has purchases and transfers with names. It never has the token, card numbers, IBANs or the balance.
+const SHARED = "Mono-export.json"
+function sharedPlace() {
+  const f = FileManager.iCloud()
+  return [f, f.joinPath(f.documentsDirectory(), SHARED)]
+}
+const isShared = () => { try { const [f, path] = sharedPlace(); return f.fileExists(path) } catch (e) { return false } }
+function sharedList(cache, now) {
+  const month = firstDay(dayKey(now)), months = yearOf(month), from = dayStart(months[months.length - 5]), names = readNames()
+  const type = Object.fromEntries((cache.cards || []).map(c => [c.id, c.type])), code = c => (c === UAH ? {} : { currency: c })
+  return allMoney(cache, chosen(cache, readChoice()), months).filter(x => x.t >= from && (TRANSFER.has(x.mcc) || x.t >= Math.min(dayStart(month), namesFrom(now)))).sort((a, b) => a.t - b.t).map(x => ({
+    time: dayKey(x.t) + " " + clock(x.t), amount: x.amount / 100, ...code(x.cur), name: x.name || (names[x.id] || [])[1] || null, group: groupOf[x.mcc] || "Other",
+    kind: x.own ? "own" : x.sign === CANCELLED ? "cancelled" : isIncome(x.amount, x.mcc, x.sign) ? "income" : "spending", from: type[x.card] || "jar", counted: !x.side,
+  }))
+}
+async function share() {
+  const say = async (title, message, yes) => {
+    const a = new Alert()
+    a.title = title
+    a.message = message
+    if (yes) { a.addAction(yes); a.addCancelAction("Cancel") } else a.addAction("OK")
+    return await a.present()
+  }
+  if (await say("Share with Claude?", "Saves this month's purchases and the transfers of five months, with names and amounts, as a file in your iCloud Drive. Claude can read it on your Mac.\n\nYour token, card numbers and balance are not in it.", "Share") !== 0) return
+  try {
+    const cache = readCache(), token = readToken()
+    if (token && !cache.broken) await sync(cache, token)
+    const now = Date.now(), items = sharedList(cache, now), [f, path] = sharedPlace(), bare = items.filter(x => !x.name).length
+    if (!items.length) throw new Error("Nothing has been read yet.")
+    f.writeString(path, JSON.stringify({ made: dayKey(now) + " " + clock(now), items }, null, 1))
+    await say("Shared", `${items.length} operations.` + (bare ? `\n\n${bare} have no name yet. Share again in a few minutes.` : ""))
+  } catch (e) { await say("Could not share", `${e.message}\n\nCheck that iCloud Drive is on for Scriptable.`) }
+}
 async function menu() {
   for (;;) {
     const m = new Alert(), refused = !!readCache().refused
     m.title = "Mono Week"
     if (refused) m.message = "monobank doesn't accept the token any more."
-    const items = [["Show the widget", "large"], ["Update", "update"], ["Choose cards", "cards"], ...(refused ? [["New token", "token"]] : [])]
+    const items = [["Show the widget", "large"], ["Update", "update"], ["Share with Claude", "share"], ...(isShared() ? [["Delete the shared file", "unshare"]] : []), ["Choose cards", "cards"], ...(refused ? [["New token", "token"]] : [])]
     items.forEach(([label]) => m.addAction(label))
     m.addCancelAction("Close")
     const i = await m.present()
     if (i === -1) return
     const what = items[i][1]
     if (what === "large") { await present(what); continue }
+    if (what === "share") { await share(); continue }
+    if (what === "unshare") { const [f, path] = sharedPlace(); f.remove(path); continue }
     if (what === "update") { if (await update()) return; continue } // the menu of the old version ends here
     return await setup(what)
   }
