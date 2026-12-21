@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-22.6"
+const VERSION = "2026-12-22.7"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -443,17 +443,17 @@ function dayBar(d, most, on, w, h) {
   return dc.getImage()
 }
 // The week: a bar for each day, and below them what was bought on one of the days. A tap on a bar chooses the day.
-function weekView(root, d, { full, low, narrow }) {
+function weekView(root, d, { full, low, narrow, tall }) {
   const v = root.addStack(), clear = col(C.bg, 0.01), refresh = s => { s.backgroundColor = clear; if (!d.refused) onTap(s, "Refresh", "refresh") }
   v.layoutVertically()
   v.setPadding(14, 16, 14, 16)
   const top = v.addStack()
   top.layoutVertically()
   refresh(top)
-  hero(top, d, narrow ? 28 : low ? 32 : 36)
+  hero(top, d, (narrow ? 28 : low ? 32 : 36) + (tall ? 4 : 0))
   v.addSpacer(7)
 
-  const c = v.addStack(), high = narrow ? 104 : low ? 112 : 124, bh = high - 38, week = d.n.periods[1]
+  const c = v.addStack(), high = (narrow ? 104 : low ? 112 : 124) + (tall ? 46 : 0), bh = high - 38, week = d.n.periods[1]
   c.layoutVertically()
   c.size = new Size(full, high)
   c.backgroundColor = col(C.card)
@@ -489,7 +489,7 @@ function weekView(root, d, { full, low, narrow }) {
   const sums = {}
   for (const g of day.list) sums[g.group] = (sums[g.group] || 0) + g.uah
   const cat = sums[d.day.cat] ? d.day.cat : "", list = cat ? day.list.filter(g => g.group === cat) : Object.entries(sums).map(([group, uah]) => ({ group, uah })).sort((a, b) => b.uah - a.uah)
-  const rh = 24, side = 14, fit = narrow ? 4 : low ? 5 : 6, long = list.length > fit, per = long ? fit - 1 : fit, page = long && d.day.page * per < list.length ? d.day.page : 0
+  const base = narrow ? 4 : low ? 5 : 6, rh = tall ? 30 : 24, side = 14, big = tall ? 1 : 0, fit = tall ? Math.floor((base * 24 + tall - 54) / rh) : base, long = list.length > fit, per = long ? fit - 1 : fit, page = long && d.day.page * per < list.length ? d.day.page : 0
   const go = (n, group) => `day:${day.key}:${n}${group ? ":" + group : ""}`, label = day.today ? "Today" : day.name
   const title = row(v)
   title.setPadding(8, 0, 2, 0)
@@ -508,42 +508,60 @@ function weekView(root, d, { full, low, narrow }) {
   text(title, money(cat ? sums[cat] : day.uah), 13.5, C.spent, "bold")
   if (!cat && list.length) title.addSpacer(side) // over the sums below, which have an arrow beside them
   if (!list.length) lineText(v, day.today ? "Nothing yet" : "Nothing spent", 13, C.dim)
-  for (const g of list.slice(page * per, page * per + per)) {
-    const s = row(v), dot = s.addStack(), sym = SFSymbol.named(SYMBOL[g.group]) || SFSymbol.named("ellipsis")
+  const start = g => {
+    const s = row(v), dot = s.addStack(), sym = SFSymbol.named(SYMBOL[g.group]) || SFSymbol.named("ellipsis"), r = tall ? 26 : 22
     s.size = new Size(full, rh)
     s.backgroundColor = clear
-    dot.size = new Size(22, 22)
-    dot.cornerRadius = 11
+    dot.size = new Size(r, r)
+    dot.cornerRadius = r / 2
     dot.backgroundColor = col(C.track)
     dot.centerAlignContent()
     sym.applySemiboldWeight()
     const i = dot.addImage(sym.image)
-    i.imageSize = new Size(12, 12)
+    i.imageSize = new Size(12 + big * 2, 12 + big * 2)
     i.tintColor = col(C.on)
     s.addSpacer(9)
+    return s
+  }
+  const purchase = (g, right) => {
+    const s = start(g), room = narrow ? 18 : 24
+    text(s, g.name.length > room ? g.name.slice(0, room - 1).trim() + "…" : g.name, 13 + big, C.ink, "semibold")
+    s.addSpacer(7)
+    text(s, g.n > 1 ? "×" + g.n : clock(g.t), 10.5 + big, C.dim)
+    s.addSpacer()
+    text(s, money(g.uah), 13.5 + big, C.ink, "bold")
+    if (right) s.addSpacer(right)
+    return s
+  }
+  for (const g of list.slice(page * per, page * per + per)) {
     if (cat) {
-      const room = narrow ? 18 : 24
-      text(s, g.name.length > room ? g.name.slice(0, room - 1).trim() + "…" : g.name, 13, C.ink, "semibold")
-      s.addSpacer(7)
-      text(s, g.n > 1 ? "×" + g.n : clock(g.t), 10.5, C.dim)
-      s.addSpacer()
-      text(s, money(g.uah), 13.5, C.ink, "bold")
+      purchase(g)
       continue
     }
+    const s = start(g), name = 84 + big * 6
     onTap(s, g.group, go(0, g.group))
-    const words = s.addStack(), bar = full - 22 - 9 - 84 - 60 - side, dc = canvas(bar, 7)
-    words.size = new Size(84, 0)
-    text(words, g.group, 13, C.ink, "semibold")
+    const words = s.addStack(), bar = full - 22 - big * 4 - 9 - name - 60 - side, dc = canvas(bar, 7)
+    words.size = new Size(name, 0)
+    text(words, g.group, 13 + big, C.ink, "semibold")
     words.addSpacer()
     fillRect(dc, 0, 0, Math.max(7, bar * g.uah / list[0].uah), 7, 3.5, C.on)
     s.addImage(dc.getImage()).imageSize = new Size(bar, 7)
     s.addSpacer()
-    text(s, money(g.uah), 13.5, C.ink, "bold")
+    text(s, money(g.uah), 13.5 + big, C.ink, "bold")
     const arrow = s.addStack()
     arrow.size = new Size(side, rh)
     arrow.centerAlignContent()
     arrow.addSpacer()
     text(arrow, "›", 14, C.dim, "semibold")
+  }
+  // The tall size has room below the categories for the biggest purchases of the day.
+  const room = fit - list.length - 1
+  if (tall && !cat && list.length && room > 0) {
+    const h = row(v)
+    h.setPadding(9, 0, 3, 0)
+    text(h, "Biggest", 12, C.dim, "semibold")
+    h.addSpacer()
+    for (const g of day.list.slice(0, room)) onTap(purchase(g, side), g.group, go(0, g.group))
   }
   if (long) {
     const rest = list.slice((page + 1) * per), s = row(v)
@@ -576,8 +594,11 @@ function buildWidget(family, d, now) {
   // Room between the paddings: iPhone SE and mini, the middle sizes, Plus and Max.
   const size = Device.screenSize(), sw = Math.min(size.width, size.height), narrow = sw <= 375, low = sw < 428
   const full = narrow ? 286 : sw >= 440 && sw < 600 ? 344 : sw >= 428 && sw < 600 ? 330 : 304
+  // The tall size, nearly the whole screen, is the large one with this much more height.
+  const tall = family === "extraLargePortrait" ? (narrow ? 174 : low ? 190 : sw >= 440 && sw < 600 ? 216 : 210) : 0
+  if (!["small", "medium"].includes(family)) family = "large"
   if (family === "large") {
-    weekView(root, d, { full, low, narrow })
+    weekView(root, d, { full, low, narrow, tall })
     return root
   }
   // The smaller sizes have no room for the days.
@@ -789,10 +810,10 @@ async function update() {
 
 // ---------- inside the app ----------
 // Opened by a tap on the widget: no menu, only the fresh widget.
-const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large"].find(x => x === (args.queryParameters || {}).show)
+const tappedSize = () => config.runsInApp && isSetUp() && ["small", "medium", "large", "extraLargePortrait"].find(x => x === (args.queryParameters || {}).show)
 async function present(family) {
   const w = buildWidget(family, await loadData(), Date.now())
-  await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : w.presentLarge())
+  await (family === "small" ? w.presentSmall() : family === "medium" ? w.presentMedium() : family === "extraLargePortrait" && w.presentExtraLargePortrait ? w.presentExtraLargePortrait() : w.presentLarge())
 }
 // A file for Claude on the user's Mac, through their own iCloud Drive. Off until it is turned on here, then renewed after each sync.
 // It has purchases and transfers with names. It never has the token, card numbers, IBANs or the balance.
