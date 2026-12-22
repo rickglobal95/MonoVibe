@@ -3,7 +3,7 @@
 // Run it inside Scriptable to set it up. The token is kept only in this iPhone's Keychain and goes only to monobank.
 // It only reads: no payments, no changes to the account.
 
-const VERSION = "2026-12-23.2"
+const VERSION = "2026-12-23.3"
 const API = "https://api.monobank.ua"
 const HOME = "https://rickglobal95.github.io/MonoVibe/" // where Update gets a newer version, only when it is tapped
 const TOKEN = "mono.token"
@@ -234,6 +234,7 @@ const GROUPS = [
   ["Cafes", "cup.and.saucer.fill", span(5811, 5814)],
   ["Transport", "car.fill", [4011, 4111, 4112, 4121, 4131, 4784, 4789, 5013, 5511, 5521, 5531, 5532, 5533, 5541, 5542, 5552, 5571, 5983, ...span(7511, 7549)]],
   ["Home", "house.fill", [780, 1520, 1711, 1731, 1740, 1750, 1761, 1771, 1799, 5021, 5039, 5072, 5074, 5200, 5211, 5231, 5251, 5261, ...span(5712, 5722), 5950, 6513, 7210, 7211, 7216, 7217, 7349, ...span(7622, 7641), 7699]],
+  ["Rent", "key.fill", []],
   ["Bills", "bolt.fill", [4812, 4813, 4814, 4816, 4821, 4899, 4900, 6300, 9211, 9222, 9311, 9399]],
   ["Health", "cross.case.fill", [4119, 5047, 5122, 5912, 5975, 5976, ...span(8011, 8099)]],
   ["Beauty", "sparkles", [5977, 7230, 7297, 7298]],
@@ -247,12 +248,12 @@ const GROUPS = [
 ]
 const groupOf = {}
 GROUPS.forEach(([name, , codes]) => codes.forEach(c => { groupOf[c] = name }))
-const COLOR = { Groceries: "#C6F24E", Cafes: "#FF8A4C", Transport: "#A48BFF", Home: "#FFD84D", Bills: "#62CBFF", Installments: "#FF8FC7", Health: "#FF7070", Beauty: "#E3A6FF", Shopping: "#4FE3B4", Fun: "#7FA6FF", Travel: "#7CE7F0", Education: "#D8C49A", Charity: "#FFB3A7", Cash: "#B7D3A8", Transfers: "#C9CDD6", Other: "#AEB3BF" }
+const COLOR = { Groceries: "#C6F24E", Cafes: "#FF8A4C", Transport: "#A48BFF", Home: "#FFD84D", Rent: "#FFE9A8", Bills: "#62CBFF", Installments: "#FF8FC7", Health: "#FF7070", Beauty: "#E3A6FF", Shopping: "#4FE3B4", Fun: "#7FA6FF", Travel: "#7CE7F0", Education: "#D8C49A", Charity: "#FFB3A7", Cash: "#B7D3A8", Transfers: "#C9CDD6", Other: "#AEB3BF" }
 const OWN_COLORS = ["#F2B25A", "#5FD0C5", "#D98BFF", "#F5EC8A", "#8EDB7B", "#FF9EAA", "#9FC4FF", "#D3F0A2"], OWN_MOST = OWN_COLORS.length
 const SYMBOL = { Other: "ellipsis", Installments: "calendar", ...Object.fromEntries(GROUPS.map(([name, symbol]) => [name, symbol])) }
 
 // The categories to choose from, with the user's own at the end.
-const BASE = ["Groceries", "Cafes", "Transport", "Home", "Bills", "Installments", "Health", "Beauty", "Shopping", "Fun", "Travel", "Education", "Charity", "Cash", "Transfers"]
+const BASE = ["Groceries", "Cafes", "Transport", "Home", "Rent", "Bills", "Installments", "Health", "Beauty", "Shopping", "Fun", "Travel", "Education", "Charity", "Cash", "Transfers"]
 const FIRST = { ...SYMBOL }
 const isEmoji = s => /[^\x00-\x7F]/.test(s) || /^[0-9#*]\uFE0F?\u20E3$/.test(s)
 function categories(edits) {
@@ -285,7 +286,8 @@ function change(n, { key, cat, buy }, always, { to, off }, now) {
 // ---------- the budget ----------
 // Kept only on this iPhone. usd: the salary, rate: 0 is monobank's. from: the day of the month when a budget month begins. bills: a whole month of them.
 // who: the names the salary comes from. limits: {category: a month}. loans: payments in parts, {name, sum, left, next, day}. skip: what is not one.
-const readPlan = () => ({ on: false, usd: 0, rate: 0, from: 7, save: 0, bills: 0, who: [], limits: {}, loans: [], skip: [], ...readFile(planPath, {}) })
+// rent: what is paid each month before anything else, {name, sum, min, max}. It may be paid from another account, so it is kept aside until a payment is seen here.
+const readPlan = () => ({ on: false, usd: 0, rate: 0, from: 10, save: 0, bills: 0, rent: [], who: [], limits: {}, loans: [], skip: [], ...readFile(planPath, {}) })
 const writePlan = plan => fm.writeString(planPath, JSON.stringify(plan))
 const two = n => String(n).padStart(2, "0"), between = (a, b) => Math.round((Date.parse(b + "T12:00:00Z") - Date.parse(a + "T12:00:00Z")) / DAY)
 const monthStart = (key, from) => (Number(key.slice(8)) < from ? lastMonth(firstDay(key)) : firstDay(key)).slice(0, 8) + two(from)
@@ -296,14 +298,32 @@ function dues(loans) {
   for (const loan of loans) for (let i = 0, m = firstDay(loan.next); i < loan.left; i++, m = nextMonth(m)) out.push({ date: i ? inMonth(m, loan.day) : loan.next, name: loan.name, sum: loan.sum, loan })
   return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : b.sum - a.sum))
 }
+// The salary and the rent often come some days before the budget month begins. Then they belong to the one that comes.
+const EARLY = 7, soonMonth = (key, from) => monthStart(addDays(key, EARLY), from)
+// Transfers that look like the rent: the first of each kind in a budget month.
+function rentOf(bought, plan) {
+  const out = new Set(), seen = {}
+  if (plan.on && plan.rent.length) for (const x of [...bought].sort((a, b) => a.t - b.t)) for (const kind of plan.rent) {
+    const sum = (-x.amount - (x.back || 0)) / 100, k = soonMonth(dayKey(x.t), plan.from) + kind.name
+    if (!TRANSFER.has(x.mcc) || x.cur !== UAH || out.has(x.id) || seen[k] || sum < kind.min || sum > kind.max) continue
+    seen[k] = true
+    out.add(x.id)
+  }
+  return out
+}
 const near = (a, b) => Math.abs(a - b) <= 1.5
 // spent: what counts, every: also what was taken out. days: how many of the days before today were read.
 function budgetOf(plan, { today, now, spent, every, all, usd, known, oldest }) {
   const from = monthStart(today, plan.from), next = nextMonth(firstDay(from)).slice(0, 8) + two(plan.from), end = addDays(next, -1), len = between(from, next), begin = dayStart(from)
-  const rate = plan.rate || usd || 0, pay = plan.usd * rate, planned = g => (g === "Installments" && plan.loans.length > 0) || (g === "Bills" && plan.bills > 0)
+  const rate = plan.rate || usd || 0, pay = plan.usd * rate, planned = g => (g === "Installments" && plan.loans.length > 0) || (g === "Bills" && plan.bills > 0) || (g === "Rent" && plan.rent.length > 0)
+  const finish = dayStart(next), holds = x => (x.month ? x.month === from : x.t >= begin && x.t < finish)
   const by = {}, sum = f => spent.reduce((n, x) => n + (x.t <= now && f(x) ? x.uah : 0), 0)
-  for (const x of spent) if (x.t >= begin && x.t <= now) by[x.group] = (by[x.group] || 0) + x.uah
-  const total = sum(x => x.t >= begin), fixed = sum(x => x.t >= begin && planned(x.group))
+  for (const x of spent) if (holds(x) && x.t <= now) by[x.group] = (by[x.group] || 0) + x.uah
+  const total = sum(holds), fixed = sum(x => holds(x) && planned(x.group))
+  // The rent that was not seen here yet, or was paid from another account.
+  const unpaid = [...plan.rent]
+  for (const x of spent.filter(x => x.group === "Rent" && holds(x))) if (unpaid.length) unpaid.splice(unpaid.indexOf([...unpaid].sort((a, b) => Math.abs(a.sum - x.uah) - Math.abs(b.sum - x.uah))[0]), 1)
+  const rentDue = unpaid.reduce((n, x) => n + x.sum, 0)
   // A payment made up to twelve days early or late is the planned one.
   const parts = every.filter(x => x.part && x.t >= dayStart(addDays(from, -12)) && x.t <= now), used = new Set()
   const list = dues(plan.loans).filter(d => {
@@ -318,16 +338,16 @@ function budgetOf(plan, { today, now, spent, every, all, usd, known, oldest }) {
   // What is usual in a month, from the days before today that were read. One big transfer is not usual.
   const usual = {}, before = Math.max(1, between(oldest, today)), start = dayStart(today)
   for (const x of spent) if (x.t >= dayStart(oldest) && x.t < start && !(x.group === "Transfers" && x.uah > 5000)) usual[x.group] = (usual[x.group] || 0) + x.uah / before * 30.44
-  const topay = loansDue + billsDue, left = pay - plan.save - total - topay, days = between(today, next), pool = pay - plan.save - fixed - topay
+  const topay = loansDue + billsDue + rentDue, left = pay - plan.save - total - topay, days = between(today, next), pool = pay - plan.save - fixed - topay
   const pace = Object.entries(usual).reduce((n, [g, v]) => n + (planned(g) ? 0 : v), 0) / 30.44, todayFlex = sum(x => x.t >= start && !planned(x.group))
   // Own salary: from the chosen names, and from the jar if the money was not taken out in cash.
-  const came = all.filter(x => x.t >= begin && x.t <= now && x.amount > 0), who = came.filter(x => !x.own && x.name && plan.who.includes(x.name)).reduce((n, x) => n + x.amount, 0) / 100
+  const came = all.filter(x => x.t <= now && x.amount > 0 && soonMonth(dayKey(x.t), plan.from) === from), who = came.filter(x => !x.own && x.name && plan.who.includes(x.name)).reduce((n, x) => n + x.amount, 0) / 100
   const jar = came.filter(x => x.name && SKIPPED.test(x.name)).reduce((n, x) => n + Math.max(0, x.amount - (x.cash || 0)), 0) / 100
   const months = {}
   for (const d of list) { const k = monthStart(d.date, plan.from); months[k] = (months[k] || 0) + d.sum }
   months[from] = (months[from] || 0) + (by.Installments || 0)
   return {
-    from, end, next, len, planned, known, pay, rate, save: plan.save, limits: plan.limits, by, total, fixed, topay, loansDue, billsDue, left, days, pool, usual, pace, who, jar, fresh, soon, list,
+    from, end, next, len, planned, holds, known, pay, rate, save: plan.save, limits: plan.limits, by, total, fixed, topay, loansDue, billsDue, rentDue, left, days, pool, usual, pace, who, jar, fresh, soon, list,
     ready: known && pay > 0, perDay: Math.max(0, (left + todayFlex) / days), debt: list.reduce((n, d) => n + d.sum, 0), months: Object.entries(months).sort((a, b) => (a[0] < b[0] ? -1 : 1)),
     // What was left at the end of each day, without what is planned.
     line: (() => { let n = pool; return [n, ...Array.from({ length: len - days + 1 }, (_, i) => (n -= sum(x => x.t >= dayStart(addDays(from, i)) && x.t < dayStart(addDays(from, i + 1)) && !planned(x.group))))] })(),
@@ -407,12 +427,14 @@ function numbers(cache, choice, now, at, plan = readPlan()) {
   }
   // Payments in parts arrive as transfers. They get a group of their own, and the name of the shop or the thing.
   const PART = /^(щомісячний платіж|погашення наступного платежу|платіж)\s+/i
+  const rents = rentOf(bought, plan)
   const edits = readEdits(), cats = categories(edits), every = bought.map(x => {
     const part = TRANSFER.has(x.mcc) && PART.test(nameFor(x)), name = part ? nameFor(x).replace(PART, "").replace(/[\s_-]*monomarket$/i, "") : nameFor(x)
     const k = shopKey(name), chose = (edits.one[x.id] || [])[1] || (k && edits.always[k])
+    const group = cats.includes(chose) ? chose : part ? "Installments" : rents.has(x.id) ? "Rent" : groupOf[x.mcc] || "Other"
     return {
-      id: x.id, t: x.t, uah: (-x.amount - (x.back || 0)) / 100 * (rate(x.cur) || 0), off: !!(edits.offOne[x.id] || (k && edits.off[k])),
-      part, first: part && /^(щомісячний )?платіж/i.test(nameFor(x)), group: cats.includes(chose) ? chose : part ? "Installments" : groupOf[x.mcc] || "Other", name: part ? name.charAt(0).toUpperCase() + name.slice(1) : name,
+      month: plan.on && group === "Rent" ? soonMonth(dayKey(x.t), plan.from) : "", id: x.id, t: x.t, uah: (-x.amount - (x.back || 0)) / 100 * (rate(x.cur) || 0), off: !!(edits.offOne[x.id] || (k && edits.off[k])),
+      part, first: part && /^(щомісячний )?платіж/i.test(nameFor(x)), group, name: part ? name.charAt(0).toUpperCase() + name.slice(1) : name,
     }
   })
   const spent = every.filter(x => !x.off)
@@ -457,9 +479,9 @@ function numbers(cache, choice, now, at, plan = readPlan()) {
     name: first === week ? "This week" : first === addDays(week, -7) ? "Last week" : day(first) + (first.slice(0, 7) === last.slice(0, 7) ? "" : mon(first)) + " – " + day(last) + mon(last),
     older: older >= before && known(dayStart(older)) ? keyOf(older) : null, newer: first === week ? null : keyOf(addDays(first, 7)), back: today,
   }
-  if (b) b.view = { key: "month", week: true, month: true, list: listOf(...range("month")), uah: b.known ? b.total : null, name: day(b.from) + mon(b.from) + " – " + day(b.end) + mon(b.end) }
+  if (b) b.view = { key: "month", week: true, month: true, list: listOf(0, Infinity, spent.filter(b.holds)), uah: b.known ? b.total : null, name: day(b.from) + mon(b.from) + " – " + day(b.end) + mon(b.end) }
   const jobs = nextReads(cache, cards, now)
-  return { every, b, names: () => incoming(all, now), cats, whole, inside: (key, x) => x.t >= range(key)[0] && x.t < range(key)[1], find: (key, cat, name) => listOf(...range(key), every.filter(x => (x.name || x.group) === name && x.group === cat))[0], total, credit, periods: periods.slice(0, 2), days, ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: jobs.filter(j => j[0] === 0 || j[0] === 2).length, checks: jobs.filter(j => j[0] % 1).length, moves: jobs.filter(j => j[0] > 2.3 && j[0] < 3).length }
+  return { every, b, names: () => incoming(all, now), cats, whole, inside: (key, x) => (b && key === "month" ? b.holds(x) : x.t >= range(key)[0] && x.t < range(key)[1]), find: (key, cat, name) => listOf(...(b && key === "month" ? [0, Infinity] : range(key)), every.filter(x => (key !== "month" || !b || b.holds(x)) && (x.name || x.group) === name && x.group === cat))[0], total, credit, periods: periods.slice(0, 2), days, ready, out: out.length, read: cards.filter(read).length, all: cards.length, left: jobs.filter(j => j[0] === 0 || j[0] === 2).length, checks: jobs.filter(j => j[0] % 1).length, moves: jobs.filter(j => j[0] > 2.3 && j[0] < 3).length }
 }
 // Who sends money, for choosing where the salary comes from.
 function incoming(all, now) {
@@ -1676,7 +1698,7 @@ async function budgetSetup() {
   if (!(cache.rates || {})[840] && !cache.broken) try { cache.rates = await readRates(); cache.ratesSeen = now; writeCache(cache) } catch (e) { console.warn(`rates: ${e.message}`) }
   const n = numbers(cache, readChoice(), now, null, { ...had, on: true }), usd = (cache.rates || {})[840] || 0
   // The page counts by itself. It gets the sums from here, never the token.
-  const b = n.b, up = x => Math.round(x / LIMIT_STEP) * LIMIT_STEP, first = !had.on && !Object.keys(had.limits).length, groups = [...n.cats, "Other"].filter(g => g !== "Installments" && g !== "Bills")
+  const b = n.b, up = x => Math.round(x / LIMIT_STEP) * LIMIT_STEP, first = !had.on && !Object.keys(had.limits).length, groups = [...n.cats, "Other"].filter(g => !["Installments", "Bills", "Rent"].includes(g))
   const plan = { ...had, on: true, limits: first ? Object.fromEntries(groups.filter(g => up(b.usual[g] || 0)).map(g => [g, up(b.usual[g])])) : had.limits, bills: first && !had.bills ? up(b.usual.Bills || 0) : had.bills }
   // A loan is shown with what is left of it now.
   plan.loans = had.loans.map(l => { const own = dues([l]).filter(d => b.list.some(x => x.loan === l && x.date === d.date)); return { ...l, left: own.length, next: own.length ? own[0].date : l.next } }).filter((l, i) => l.left || between(had.loans[i].next, today) < 400)
@@ -1700,7 +1722,9 @@ async function budgetSetup() {
 function clean(p, had) {
   const num = (x, most = 1e8) => { const n = Number(x); return isFinite(n) && n > 0 ? Math.min(n, most) : 0 }, day = x => /^\d{4}-\d\d-\d\d$/.test(x) && isFinite(Date.parse(x))
   return {
-    on: true, usd: num(p.usd), rate: num(p.rate, 1000), from: Math.min(28, Math.max(1, Math.round(num(p.from)) || 7)), save: num(p.save), bills: num(p.bills), who: (p.who || []).map(String),
+    on: true, usd: num(p.usd), rate: num(p.rate, 1000), from: Math.min(28, Math.max(1, Math.round(num(p.from)) || 10)), save: num(p.save), bills: num(p.bills), who: (p.who || []).map(String),
+    // Seen as the rent: about the same sum, or the range that was known before.
+    rent: (p.rent || []).filter(x => num(x.sum)).slice(0, 6).map(x => { const sum = num(x.sum); return { name: String(x.name || "Rent").slice(0, 30), sum, min: Math.min(num(x.min) || sum, sum * 0.88), max: Math.max(num(x.max), sum * 1.12) } }),
     limits: Object.fromEntries(Object.entries(p.limits || {}).map(([g, n]) => [g, num(n)]).filter(x => x[1])), skip: [...had.skip, ...(p.skip || []).map(String)].filter((x, i, a) => a.indexOf(x) === i).slice(-50),
     loans: (p.loans || []).filter(l => num(l.sum) && day(l.next)).map(l => ({ name: String(l.name || "Installment").slice(0, 40), sum: num(l.sum), left: Math.min(120, Math.round(num(l.left))), next: l.next, day: Number(l.day) || Number(l.next.slice(8)) })),
   }
@@ -1723,23 +1747,25 @@ function last(l){var y=+l.next.slice(0,4),m=+l.next.slice(5,7)-1+(+l.left||1)-1;
 function step(k,n){return'<span class="st"><button type="button" data-k="'+E(k)+'" data-n="-1" aria-label="'+E(k)+' less">\u2212</button><b>'+(n?K(n):"\u2013")+'</b><button type="button" data-k="'+E(k)+'" data-n="1" aria-label="'+E(k)+' more">+</button></span>'}
 function due(){ // still to pay in this budget month: known for the loans that were saved, counted for the others
 var end=new Date(Date.parse(D.today+"T12:00:00Z")+(D.left-1)*864e5).toISOString().slice(0,10);return P.loans.reduce(function(s,l){return s+(+l.left>0&&l.next&&l.next<=end?V(l.sum):0)},0)}
-function sums(){var pay=V(P.usd)*(V(P.rate)||D.usd),loans=D.paid.loans+due(),lim=0;for(var g in P.limits)lim+=P.limits[g];return{pay:pay,loans:loans,free:pay-P.save-loans-Math.max(P.bills,P.bills?D.paid.bills:0)-lim}}
+function sums(){var pay=V(P.usd)*(V(P.rate)||D.usd),loans=D.paid.loans+due(),lim=0;for(var g in P.limits)lim+=P.limits[g];var rent=P.rent.reduce(function(s,x){return s+V(x.sum)},0);return{pay:pay,loans:loans,free:pay-P.save-loans-rent-Math.max(P.bills,P.bills?D.paid.bills:0)-lim}}
 function foot(){var x=sums(),f=q("#free");f.className="free"+(x.free<0?" bad":"");f.innerHTML="<span>"+(x.pay?x.free<0?"Too much planned":"Not planned yet":"Type your salary")+"</span><b>"+(x.pay?M(Math.abs(x.free)):"")+"</b>";var p=q("#pay");if(p)p.textContent=x.pay?M(x.pay):"\u2013"
-var bad=!x.pay||P.loans.some(function(l){return !l.fresh&&(!(+l.left>=0)||!V(l.sum)||!l.next)});q("#s").disabled=bad;var o=JSON.parse(JSON.stringify(P));o.usd=V(P.usd);o.rate=V(P.rate);o.loans=o.loans.filter(function(l){return !l.fresh||+l.left>0});o.loans.forEach(function(l){l.sum=V(l.sum);l.left=+l.left||0;delete l.fresh;delete l.key});q("#s").dataset.v=JSON.stringify(o)}
+var bad=!x.pay||P.loans.some(function(l){return !l.fresh&&(!(+l.left>=0)||!V(l.sum)||!l.next)});q("#s").disabled=bad;var o=JSON.parse(JSON.stringify(P));o.usd=V(P.usd);o.rent.forEach(function(x){x.sum=V(x.sum)});o.rate=V(P.rate);o.loans=o.loans.filter(function(l){return !l.fresh||+l.left>0});o.loans.forEach(function(l){l.sum=V(l.sum);l.left=+l.left||0;delete l.fresh;delete l.key});q("#s").dataset.v=JSON.stringify(o)}
 function draw(){var h="",x=sums()
 q("#lead").textContent="From the "+P.from+(P.from%10==1&&P.from!=11?"st":P.from%10==2&&P.from!=12?"nd":P.from%10==3&&P.from!=13?"rd":"th")+" of each month. It is kept only on this iPhone."
 h+='<div class="card"><div class="li"><span>Salary, $</span><input id="usd" inputmode="decimal" value="'+E(P.usd||"")+'" aria-label="Salary in dollars"></div><div class="li"><span>Your rate<small>'+(D.usd?"empty: monobank\u2019s, now "+D.usd:"monobank gave no rate yet")+'</small></span><input id="rate" inputmode="decimal" placeholder="'+(D.usd||"")+'" value="'+E(P.rate||"")+'" aria-label="Your rate"></div><div class="li"><span>In hryvnias</span><b id="pay"></b></div><div class="li"><span>It comes around the</span><span class="st"><button type="button" data-k="*from" data-n="-1" aria-label="Earlier">\u2212</button><b>'+P.from+'</b><button type="button" data-k="*from" data-n="1" aria-label="Later">+</button></span></div><div class="li"><span>Put aside</span>'+step("*save",P.save)+'</div></div>'
 if(D.names.length){h+='<h3>Who sends your salary</h3><div class="card">'+D.names.map(function(n){var on=P.who.indexOf(n[0])>=0;return'<button type="button" class="li" data-w="'+E(n[0])+'" aria-pressed="'+on+'"><i class="tick'+(on?"":" no")+'" style="font-style:normal">\u2713</i><span>'+E(n[0])+'</span><b>'+K(n[1])+'</b></button>'}).join("")+'</div>'
 if(D.was)h+='<p class="lead" style="margin:9px 2px 0;font-size:14px">In mono this budget month: '+K(D.came[0]+D.came[1])+(D.came[1]?', with '+K(D.came[1])+' from \u00abна зп\u00bb':'')+'</p>'}
+h+='<h3>Rent</h3><div class="card">'+P.rent.map(function(x,i){return'<div class="li"><input data-r="name" data-i="'+i+'" maxlength="30" placeholder="Name" aria-label="Name" value="'+E(x.name)+'" style="flex:1;text-align:left;color:#F4F6FA"><input data-r="sum" data-i="'+i+'" inputmode="decimal" placeholder="0" aria-label="A month" value="'+E(x.sum)+'"></div>'}).join("")+(P.rent.length<6?'<button type="button" class="li" data-ar style="color:#FFD166;font-weight:600">+ Add rent</button>':"")+'</div><p class="lead" style="margin:9px 2px 0;font-size:14px">Kept aside until it is paid from mono. If you pay it from NovaPay, it stays aside.</p>'
 h+='<h3>Installments, '+K(x.loans)+' this month</h3><div class="card">'+P.loans.map(function(l,i){var on=open===i||l.fresh;return'<button type="button" class="li" data-o="'+i+'"><span>'+(l.fresh?'<i class="tag" style="font-style:normal">New</i>':"")+E(l.name||"Installment")+'<small>'+(l.fresh?"How many payments are left?":+l.left?l.left+" left, till "+last(l):"Paid")+'</small></span><b>'+M(V(l.sum))+'</b></button>'+(on?'<div class="ed"><label class="w">Name<input data-f="name" data-i="'+i+'" maxlength="40" value="'+E(l.name)+'"></label><label>Each month<input data-f="sum" data-i="'+i+'" inputmode="decimal" value="'+E(l.sum)+'"></label><label>Payments left<input data-f="left" data-i="'+i+'" inputmode="numeric" value="'+E(l.left)+'"></label><label class="w">Next payment<input data-f="next" data-i="'+i+'" type="date" value="'+E(l.next)+'"></label><button type="button" class="plain r" data-x="'+i+'">'+(l.fresh?"Not an installment":"Remove")+'</button></div>':"")}).join("")+'<button type="button" class="li" data-a style="color:#FFD166;font-weight:600">+ Add an installment</button></div>'
 h+='<h3>Limits for a month</h3><div class="card"><div class="li"><span>Bills<small>usually '+K(D.usual.Bills||0)+'</small></span>'+step("*bills",P.bills)+'</div>'+D.groups.slice().sort(function(a,b){return(D.usual[b]||0)-(D.usual[a]||0)}).map(function(g){return'<div class="li"><span>'+(D.icons[g]?D.icons[g]+" ":"")+E(g)+'<small>usually '+K(D.usual[g]||0)+'</small></span>'+step(g,P.limits[g]||0)+'</div>'}).join("")+'</div>'
 if(D.was)h+='<button type="button" class="plain r" data-do="off" style="width:100%;text-align:center;margin-top:12px">Turn the budget off</button>'
 q("#all").innerHTML=h;foot()}
-document.addEventListener("input",function(e){var t=e.target;if(t.id)P[t.id]=t.value;else{var l=P.loans[t.dataset.i],f=t.dataset.f;l[f]=t.value;if(f==="next")l.day=+t.value.slice(8);}foot()})
+document.addEventListener("input",function(e){var t=e.target;if(t.id)P[t.id]=t.value;else if(t.dataset.r)P.rent[t.dataset.i][t.dataset.r]=t.value;else{var l=P.loans[t.dataset.i],f=t.dataset.f;l[f]=t.value;if(f==="next")l.day=+t.value.slice(8);}foot()})
 document.addEventListener("click",function(e){var b=e.target.closest("button");if(!b)return;var d=b.dataset
 if(d.k){var n=+d.n;if(d.k==="*from")P.from=Math.min(28,Math.max(1,P.from+n));else{var one=d.k==="*save"?1000:500,o=d.k==="*save"?P.save:d.k==="*bills"?P.bills:P.limits[d.k]||0,v=Math.max(0,(n>0?Math.floor(o/one)+1:Math.ceil(o/one)-1)*one);if(d.k==="*save")P.save=v;else if(d.k==="*bills")P.bills=v;else if(v)P.limits[d.k]=v;else delete P.limits[d.k]}}
 else if(d.w){var i=P.who.indexOf(d.w);if(i<0)P.who.push(d.w);else P.who.splice(i,1)}
 else if(d.o)open=open===+d.o?-1:+d.o
+else if("ar" in d)P.rent.push({name:P.rent.length?"":"Rent",sum:""})
 else if("a" in d){P.loans.push({name:"",sum:"",left:"",next:D.today,day:+D.today.slice(8)});open=P.loans.length-1}
 else if(d.x){var l=P.loans.splice(+d.x,1)[0];if(l.key)P.skip.push(l.key);open=-1}
 else return;draw()})
